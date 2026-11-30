@@ -36,7 +36,7 @@ if os.environ.get("QUADRUPED_PYMPC_ROS2_SOURCED") != "1":
 
 import rclpy 
 from rclpy.node import Node 
-from dls2_interface.msg import BaseState, BaseStateDebug, BlindState, ControlSignal, TimeDebug
+from dls2_interface.msg import BaseState, BlindState, ControlSignal, Imu, TimeDebug
 from unitree_go.msg import LowState
 
 import time
@@ -65,8 +65,8 @@ class Simulator_Node(Node):
 
         # Subscribers and Publishers
         self.publisher_base_state = self.create_publisher(BaseState,"/base_state", 1)
-        self.publisher_base_state_debug = self.create_publisher(BaseStateDebug, "/base_state_debug", 1)
         self.publisher_blind_state = self.create_publisher(BlindState,"/blind_state_legged", 1)
+        self.publisher_imu = self.create_publisher(Imu,"/imu", 1)
         self.publisher_low_state = self.create_publisher(LowState,"/lowstate", 1)
         self.subscriber_control_signal = self.create_subscription(ControlSignal,"/control_signal_legged", self.get_control_signal_callback, 1)
 
@@ -135,6 +135,7 @@ class Simulator_Node(Node):
         action[self.env.legs_tau_idx.RR] = self.desired_tau.RR.reshape(-1)
         self.env.step(action=action)
 
+        # Publish Base State ------------------------------------------------
         base_lin_vel = self.env.base_lin_vel(frame='world')
         base_ang_vel = self.env.base_ang_vel(frame='base')
         base_pos = self.env.base_pos
@@ -147,22 +148,30 @@ class Simulator_Node(Node):
         base_state_msg.velocity.angular = base_ang_vel
         self.publisher_base_state.publish(base_state_msg)
 
-        base_state_debug_msg = BaseStateDebug()
-        base_state_debug_msg.frame_id = "world"
-        base_state_debug_msg.sequence_id = self.publish_count
-        base_state_debug_msg.timestamp = float(self.env.mjData.time)
-        base_state_debug_msg.robot_name = cfg.robot
-        base_state_debug_msg.linear_velocity_base = (
-            np.asarray(base_lin_vel_body, dtype=np.float32).reshape(3).tolist()
-        )
-        self.publisher_base_state_debug.publish(base_state_debug_msg)
         self.publish_count += 1
+
+        # Publish Joints ------------------------------------------------
+        # Joint effort = torque actually applied by the actuators (after ctrl/force range clipping),
+        # expressed in DoF space, so it has the same ordering as qvel[6:]
+        joints_effort = self.env.mjData.qfrc_actuator[6:]
 
         blind_state_msg = BlindState()
         blind_state_msg.joints_position = self.env.mjData.qpos[7:].tolist()
         blind_state_msg.joints_velocity = self.env.mjData.qvel[6:].tolist()
+        blind_state_msg.joints_effort = joints_effort.tolist()
         self.publisher_blind_state.publish(blind_state_msg)
 
+        # Publish IMU ------------------------------------------------
+        imu_msg = Imu()
+        imu_msg.linear_acceleration = self.env.mjData.sensordata[0:3]
+        imu_msg.angular_velocity = self.env.mjData.sensordata[3:6]
+        # To be compliant with our hal, we expect the xyzw order,
+        # but mujoco gives us wxyz, so we roll the array to get the correct order
+        imu_msg.orientation = np.roll(np.array(self.env.mjData.sensordata[9:13]), -1)
+        self.publisher_imu.publish(imu_msg)
+
+        # Publish Low State of Unitree ------------------------------------------------
+        # FR, FL, RR, RL convention to follow the unitree standard msgs
 
         # Compute feet contact forces ------------------------------------------------
         feet_GRF = {leg: np.zeros(3) for leg in ["FL", "FR", "RL", "RR"]}
@@ -182,21 +191,23 @@ class Simulator_Node(Node):
                 feet_GRF[leg_from_geom_id[foot_geom_id]] += rotation_contact.T @ force_contact[:3]
 
 
-        # Publish Low State of Unitree ------------------------------------------------
-        # FR, FL, RR, RL convention to follow the unitree standard msgs
         lowstate_msg = LowState()
         for i in range(3):
             lowstate_msg.motor_state[i].q = self.env.mjData.qpos[10+i]
             lowstate_msg.motor_state[i].dq = self.env.mjData.qvel[9+i]
+            lowstate_msg.motor_state[i].tau_est = joints_effort[3+i]
         for i in range(3):
             lowstate_msg.motor_state[i+3].q = self.env.mjData.qpos[7+i]
             lowstate_msg.motor_state[i+3].dq = self.env.mjData.qvel[6+i]
+            lowstate_msg.motor_state[i+3].tau_est = joints_effort[0+i]
         for i in range(3):
             lowstate_msg.motor_state[i+6].q = self.env.mjData.qpos[16+i]
             lowstate_msg.motor_state[i+6].dq = self.env.mjData.qvel[15+i]
+            lowstate_msg.motor_state[i+6].tau_est = joints_effort[9+i]
         for i in range(3):
             lowstate_msg.motor_state[i+9].q = self.env.mjData.qpos[13+i]
             lowstate_msg.motor_state[i+9].dq = self.env.mjData.qvel[12+i]
+            lowstate_msg.motor_state[i+9].tau_est = joints_effort[6+i]
 
         lowstate_msg.foot_force = np.array([abs(feet_GRF["FR"][2]), abs(feet_GRF["FL"][2]), abs(feet_GRF["RR"][2]), abs(feet_GRF["RL"][2])], dtype=np.int16)
         lowstate_msg.imu_state.accelerometer = self.env.mjData.sensordata[0:3].astype(np.float32)

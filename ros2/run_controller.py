@@ -797,7 +797,7 @@ class Quadruped_PyMPC_Node(Node):
             return
 
         control_signal_msg = ControlSignal()
-        control_signal_msg.timestamp = float(self.get_clock().now().nanoseconds)
+        control_signal_msg.header.timestamp = int(self.get_clock().now().nanoseconds)
         control_signal_msg.joints_torques = np.concatenate([self.tau.FL, self.tau.FR, self.tau.RL, self.tau.RR], axis=0).ravel().tolist()
         control_signal_msg.joints_position = np.concatenate([pd_target_joints_pos.FL, pd_target_joints_pos.FR, pd_target_joints_pos.RL, pd_target_joints_pos.RR], axis=0).ravel().tolist()
         control_signal_msg.joints_velocity = np.concatenate([pd_target_joints_vel.FL, pd_target_joints_vel.FR, pd_target_joints_vel.RL, pd_target_joints_vel.RR], axis=0).ravel().tolist()

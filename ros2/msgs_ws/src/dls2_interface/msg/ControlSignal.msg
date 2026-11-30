@@ -1,7 +1,6 @@
-# Header
-string frame_id
-uint32 sequence_id
-float64 timestamp
+# header
+dls2_interface/DlsHeader header
+string robot_name
 
 uint8 control_mode
 
