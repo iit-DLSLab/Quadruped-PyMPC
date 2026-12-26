@@ -124,6 +124,11 @@ class SRBDControllerInterface:
 
         # If we use sampling
         if self.type == 'sampling':
+            import jax  # needed only by the sampling controller
+
+            # Always the same type, otherwise jax compiles again the controller when the step frequency is optimized
+            pgg_step_freq = float(pgg_step_freq)
+
             # Convert data to jax and shift previous solution
             state_current_jax, reference_state_jax = self.controller.prepare_state_and_reference(
                 state_current, ref_state, current_contact, self.previous_contact_mpc, time_since_last_solve
@@ -201,18 +206,24 @@ class SRBDControllerInterface:
                         optimize_swing,
                     )
 
+            # Copy the results from the gpu all together, each separate copy costs around 0.05 ms
+            nmpc_GRFs, nmpc_predicted_state, self.controller.best_control_parameters = jax.device_get(
+                (nmpc_GRFs, nmpc_predicted_state, self.controller.best_control_parameters)
+            )
+
             # Feedback-MPPI gain of the last sampling iteration, see 'use_riccati_feedback' in the config
             if feedback_gain is not None:
                 self.controller.riccati_K = np.array(feedback_gain)
                 self.controller.riccati_x = np.array(state_current_jax)
 
+            # The footholds are not optimized: the legs in swing take the reference, and, as in the gradient-based
+            # mpc, the ones in stance their actual position (it is used by the early stance detector at the lift off)
             nmpc_footholds = LegsAttr(
-                FL=ref_state["ref_foot_FL"][0],
-                FR=ref_state["ref_foot_FR"][0],
-                RL=ref_state["ref_foot_RL"][0],
-                RR=ref_state["ref_foot_RR"][0],
+                FL=state_current["foot_FL"] if current_contact[0] else ref_state["ref_foot_FL"][0],
+                FR=state_current["foot_FR"] if current_contact[1] else ref_state["ref_foot_FR"][0],
+                RL=state_current["foot_RL"] if current_contact[2] else ref_state["ref_foot_RL"][0],
+                RR=state_current["foot_RR"] if current_contact[3] else ref_state["ref_foot_RR"][0],
             )
-            nmpc_GRFs = np.array(nmpc_GRFs)
 
             nmpc_joints_pos = None
             nmpc_joints_vel = None

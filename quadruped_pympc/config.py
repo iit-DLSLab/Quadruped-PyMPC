@@ -228,30 +228,30 @@ mpc_params = {
     # ----- START properties only for the sampling-based mpc -----
 
     # this is used only in the case 'sampling'.
-    'sampling_method':                         'ot_mpc',  # 'random_sampling', 'mppi', 'cem_mppi', 'ot_mpc'
+    'sampling_method':                         'mppi',  # 'random_sampling', 'mppi', 'cem_mppi', 'ot_mpc'
     'control_parametrization':                 'cubic_spline', # 'cubic_spline', 'linear_spline', 'zero_order'
     'num_splines':                             2,  # number of splines to use for the control parametrization
     'num_parallel_computations':               10000,  # More is better, but slower computation!
     'num_sampling_iterations':                 1,  # More is better, but slower computation!
     'device':                                  'gpu',  # 'gpu', 'cpu'
-    # convariances for the sampling methods
-    'sigma_cem_mppi':                          20.0,
+    # standard deviations [N] of the noise for the sampling methods, the same for fx, fy, fz. Scaled with the mass (3 N on go2)
+    'sigma_cem_mppi':                          0.5 * mass,
     'sigma_cem_mppi_reset_every':              2,  # reset the cem_mppi covariance every k mpc calls (1 = always)
-    'sigma_mppi':                              20.0,
+    'sigma_mppi':                              0.5 * mass,
     'temperature_mppi':                        0.03,  # relative to the cost spread. Lower = greedier (better tracking), higher = smoother (more robust)
-    'sigma_random_sampling':                   [1.0, 8.0, 20.0],
+    'sigma_random_sampling':                   [0.03 * mass, 0.13 * mass, 0.33 * mass],
     # OT-MPC (https://arxiv.org/abs/2605.02147): particles move toward the low-cost proposals they are coupled with
     # by entropic optimal transport, instead of the global MPPI average. It uses also temperature_mppi
-    'sigma_ot_mpc':                            20.0,
+    'sigma_ot_mpc':                            0.5 * mass,
     'ot_mpc_num_particles':                    16,  # candidate solutions kept across mpc calls
     'ot_mpc_epsilon':                          0.05,  # entropic regularization, relative to the median transport cost
     'ot_mpc_step_size':                        0.7,  # relaxation of the barycentric update, in (0, 1]
     'ot_mpc_exploration':                      0.1,  # fraction of proposals sampled around zero instead of the particles
     'ot_mpc_sinkhorn_iterations':              30,
-    'shift_solution':                          False,
+    'shift_solution':                          True,  # shift the previous solution ahead of the elapsed time, before using it as warm start
     # refine the sampled solution with a few Adam steps on the gradient of the rollout cost (0 = off).
     # The refined solution is used only if it decreases the cost
-    'gradient_refinement_steps':               2,
+    'gradient_refinement_steps':               0,
     'gradient_refinement_lr':                  0.5,  # [N] approximately the change of each parameter per step
 
     # ----- END properties for the sampling-based mpc -----

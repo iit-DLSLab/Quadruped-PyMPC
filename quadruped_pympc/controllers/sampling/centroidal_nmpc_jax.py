@@ -36,8 +36,6 @@ class Sampling_MPC:
         self.control_dim = 24
         self.reference_dim = self.state_dim
 
-        self.max_sampling_forces_x = 10
-        self.max_sampling_forces_y = 10
         self.max_sampling_forces_z = 30
 
         if device == "gpu":
@@ -194,6 +192,8 @@ class Sampling_MPC:
         self.best_control_parameters = jnp.zeros((self.num_control_parameters,), dtype=dtype_general)
         self.master_key = jax.random.PRNGKey(42)
         self.sampling_key = self.master_key
+        # Small computations, like this one and the shift of the solution, are faster on cpu than going to the gpu and back
+        self.jitted_split_key = jax.jit(jax.random.split, device=jax.devices('cpu')[0])
         self.initial_random_parameters = jax.random.uniform(
             key=self.master_key,
             minval=-self.max_sampling_forces_z,
@@ -212,7 +212,7 @@ class Sampling_MPC:
         # Used to shift the previous solution ahead (see shift_solution)
         self.shift_accumulator = 0.0
         if self.control_parametrization == "linear_spline" or self.control_parametrization == "cubic_spline":
-            self.jitted_shift_spline_parameters = jax.jit(self.shift_spline_parameters, device=self.device)
+            self.jitted_shift_spline_parameters = jax.jit(self.shift_spline_parameters, device=jax.devices('cpu')[0])
 
 
 
@@ -401,20 +401,20 @@ class Sampling_MPC:
             f_z_RR = reference_force_stance_legs + f_z_RR
 
             # Foot in swing (contact sequence = 0) have zero force
-            f_x_FL = f_x_FL * contact_sequence[0][n] / (self.max_sampling_forces_z/self.max_sampling_forces_x)
-            f_y_FL = f_y_FL * contact_sequence[0][n] / (self.max_sampling_forces_z/self.max_sampling_forces_y)
+            f_x_FL = f_x_FL * contact_sequence[0][n]
+            f_y_FL = f_y_FL * contact_sequence[0][n]
             f_z_FL = f_z_FL * contact_sequence[0][n]
 
-            f_x_FR = f_x_FR * contact_sequence[1][n] / (self.max_sampling_forces_z/self.max_sampling_forces_x)
-            f_y_FR = f_y_FR * contact_sequence[1][n] / (self.max_sampling_forces_z/self.max_sampling_forces_y)
+            f_x_FR = f_x_FR * contact_sequence[1][n]
+            f_y_FR = f_y_FR * contact_sequence[1][n]
             f_z_FR = f_z_FR * contact_sequence[1][n]
 
-            f_x_RL = f_x_RL * contact_sequence[2][n] / (self.max_sampling_forces_z/self.max_sampling_forces_x)
-            f_y_RL = f_y_RL * contact_sequence[2][n] / (self.max_sampling_forces_z/self.max_sampling_forces_y)
+            f_x_RL = f_x_RL * contact_sequence[2][n]
+            f_y_RL = f_y_RL * contact_sequence[2][n]
             f_z_RL = f_z_RL * contact_sequence[2][n]
 
-            f_x_RR = f_x_RR * contact_sequence[3][n] / (self.max_sampling_forces_z/self.max_sampling_forces_x)
-            f_y_RR = f_y_RR * contact_sequence[3][n] / (self.max_sampling_forces_z/self.max_sampling_forces_y)
+            f_x_RR = f_x_RR * contact_sequence[3][n]
+            f_y_RR = f_y_RR * contact_sequence[3][n]
             f_z_RR = f_z_RR * contact_sequence[3][n]
 
             # Enforce force constraints
@@ -465,7 +465,10 @@ class Sampling_MPC:
 
             # Calculate cost regulation state
             state_error = state_next - reference[0 : self.state_dim]
-            error_cost = state_error.T @ self.Q @ state_error
+            # As in acados, the stage costs are multiplied by dt, and the one of the last state (terminal cost) is not.
+            # So, the solution is pushed to reach the reference at the end of the horizon
+            cost_scaling = jnp.where(n == self.horizon - 1, 1.0, self.robot.dts[n])
+            error_cost = cost_scaling * jnp.sum(jnp.diag(self.Q) * state_error**2)  # Q is diagonal
 
             # Calculate cost regulation input
             """input_for_cost = jnp.array(
@@ -565,8 +568,8 @@ class Sampling_MPC:
                 self.num_control_parameters_single_leg * leg_id : self.num_control_parameters_single_leg * (leg_id + 1)
             ]
             f_x, f_y, f_z = spline_funs[leg_id](leg_parameters, 0.0, 1)
-            f_x = f_x * contact[leg_id] / (self.max_sampling_forces_z / self.max_sampling_forces_x)
-            f_y = f_y * contact[leg_id] / (self.max_sampling_forces_z / self.max_sampling_forces_y)
+            f_x = f_x * contact[leg_id]
+            f_y = f_y * contact[leg_id]
             f_z = (reference_force_stance_legs + f_z) * contact[leg_id]
             forces += [f_x, f_y, f_z]
 
@@ -603,7 +606,7 @@ class Sampling_MPC:
         return grf_jacobian @ parameters_gradient
 
     def with_newkey(self):
-        self.master_key, self.sampling_key = jax.random.split(self.master_key)
+        self.master_key, self.sampling_key = np.array(self.jitted_split_key(self.master_key))
         return self
 
     def get_key(self):
@@ -651,7 +654,7 @@ class Sampling_MPC:
         """
 
         if self.control_parametrization == "linear_spline" or self.control_parametrization == "cubic_spline":
-            parameters = jnp.asarray(best_control_parameters)
+            parameters = np.asarray(best_control_parameters)
             if parameters.ndim == 2:
                 return np.array(jax.vmap(self.jitted_shift_spline_parameters, in_axes=(0, None))(parameters, step))
             return np.array(self.jitted_shift_spline_parameters(parameters, step))
@@ -1033,8 +1036,7 @@ class Sampling_MPC:
         new_sigma_cem_mppi = jnp.cov(elite, rowvar=False) + np.eye(self.num_control_parameters) * 1e-8
         new_sigma_cem_mppi = jnp.diag(new_sigma_cem_mppi)
         new_sigma_cem_mppi = jnp.sqrt(new_sigma_cem_mppi)
-        new_sigma_cem_mppi = jnp.where(new_sigma_cem_mppi > 5, 5, new_sigma_cem_mppi)
-        new_sigma_cem_mppi = jnp.where(new_sigma_cem_mppi < 0.2, 0.2, new_sigma_cem_mppi)
+        new_sigma_cem_mppi = jnp.clip(new_sigma_cem_mppi, 0.2, config.mpc_params['sigma_cem_mppi'])
 
         best_freq = 1.65
 

@@ -19,10 +19,6 @@ class EarlyStanceDetector:
             self.activated = False
         else:
             self.activated = True
-            
-
-        if(cfg.mpc_params['type'] == 'sampling'):
-            self.activated = False # TO FIX
 
 
         self.early_stance_time_threshold = 0.07
