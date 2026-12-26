@@ -79,6 +79,7 @@ class QuadrupedPyMPC_Wrapper:
         tau: LegsAttr,
         inertia: np.ndarray,
         mujoco_contact: np.ndarray,
+        swing_heightmap=None,
     ) -> LegsAttr:
         """Given the current state of the robot (and the reference),
             compute the torques to be applied to the motors.
@@ -108,6 +109,7 @@ class QuadrupedPyMPC_Wrapper:
             legs_qvel_idx (LegsAttr): indices of the joint velocities
             tau (LegsAttr): joint torques
             inertia (np.ndarray): inertia matrix of the robot (CCRBI)
+            swing_heightmap: elongated heightmap used to avoid the terrain with the swings, only if not blind
 
         Returns:
             LegsAttr: torques to be applied to the motors
@@ -131,6 +133,7 @@ class QuadrupedPyMPC_Wrapper:
                 ref_base_ang_vel,
                 mujoco_contact,
                 joints_vel=LegsAttr(**{leg: qvel[legs_qvel_idx[leg]] for leg in legs_order}),
+                swing_heightmap=swing_heightmap,
             )
         )
 

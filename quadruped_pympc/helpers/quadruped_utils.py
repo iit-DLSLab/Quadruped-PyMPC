@@ -71,8 +71,8 @@ def plot_swing_mujoco(
         if swing_time[leg_name] == 0.0:
             continue
         for point_idx, foot_swing_time in enumerate(np.linspace(swing_time[leg_name], swing_period, NUM_TRAJ_POINTS)):
-            ref_foot_pos, _, _ = swing_traj_controller.swing_generator.compute_trajectory_references(
-                foot_swing_time, lift_off_positions[leg_name], nmpc_footholds[leg_name], 
+            ref_foot_pos, _, _ = swing_traj_controller.compute_swing_references(
+                leg_id, foot_swing_time, lift_off_positions[leg_name], nmpc_footholds[leg_name], 
                 early_stance_detector.hitmoments[leg_name], early_stance_detector.hitpoints[leg_name]
             )
             des_foot_traj[leg_name].append(ref_foot_pos.squeeze())

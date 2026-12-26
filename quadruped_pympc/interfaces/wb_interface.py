@@ -17,6 +17,7 @@ from quadruped_pympc.helpers.early_stance_detector import EarlyStanceDetector
 
 if cfg.locomotion_params['visual_foothold_adaptation'] != 'blind':
     from quadruped_pympc.helpers.visual_foothold_adaptation import VisualFootholdAdaptation
+    from quadruped_pympc.helpers.visual_swing_adaptation import VisualSwingAdaptation
 
 
 class WBInterface:
@@ -110,6 +111,13 @@ class WBInterface:
             self.vfa = VisualFootholdAdaptation(
                 legs_order=self.legs_order, adaptation_strategy=cfg.locomotion_params['visual_foothold_adaptation']
             )
+            # Visual swing adaptation, to avoid the terrain between the footholds
+            self.vsa = VisualSwingAdaptation(
+                max_step_height=cfg.locomotion_params['reflex_max_step_height'],
+                foot_radius=float(self.ik.env.mjModel.geom_size[self.ik.env._feet_geom_id.FL][0]),
+                clearance=cfg.locomotion_params['swing_terrain_clearance'],
+                legs_order=self.legs_order,
+            )
 
         # Reference modulator (velocity modulator and integrators) --------------------------------
         self.rm = ReferenceModulator()
@@ -137,6 +145,7 @@ class WBInterface:
         ref_base_ang_vel: np.ndarray,
         mujoco_contact: np.ndarray = None,
         joints_vel: LegsAttr = None,
+        swing_heightmap=None,
     ) -> [dict, dict, list, LegsAttr, list, list, float, bool]:
         """Update the state and reference for the whole body controller, including the contact sequence, footholds, and terrain estimation.
 
@@ -155,6 +164,8 @@ class WBInterface:
             ref_base_lin_vel (np.ndarray): reference base linear velocity in world frame
             ref_base_ang_vel (np.ndarray): reference base angular velocity in world frame
             joints_vel (LegsAttr): joint velocities, used only by the 'kinodynamic' mpc with the full centroidal model
+            swing_heightmap: elongated heightmap used to sample the terrain under the swings, only if not blind.
+                If None, the swings do not consider the terrain
 
         Returns:
             state_current (dict): dictionary of the state of the robot that is used in the mpc
@@ -256,8 +267,8 @@ class WBInterface:
             com_height_nominal=cfg.locomotion_params['ref_z'],
         )
 
-        # Adjust the footholds given the terrain -----------------------------------------------------
-        if cfg.locomotion_params['visual_foothold_adaptation'] != 'blind':
+        # Adjust the footholds given the terrain, if there is a map ------------------------------------
+        if cfg.locomotion_params['visual_foothold_adaptation'] != 'blind' and heightmaps is not None:
             time_adaptation = time.time()
             if self.stc.check_apex_condition(self.current_contact, interval=0.01) and self.vfa.initialized == False:
                 for leg_id, leg_name in enumerate(legs_order):
@@ -271,6 +282,25 @@ class WBInterface:
                 self.vfa.reset()
 
             ref_feet_pos, ref_feet_constraints = self.vfa.get_footholds_adapted(ref_feet_pos)
+
+            if swing_heightmap is not None:
+                ref_feet_pos = self.vsa.update_swing_terrain(
+                    swing_heightmap,
+                    self.current_contact,
+                    self.previous_contact,
+                    self.stc.swing_time,
+                    self.stc.swing_period,
+                    self.frg.lift_off_positions,
+                    ref_feet_pos,
+                    ref_base_lin_vel,
+                    base_ori_euler_xyz[2],
+                    footholds_adapted=self.vfa.initialized,
+                )
+                if cfg.mpc_params['type'] == 'kinodynamic':
+                    # It follows the swing by itself, so the shape is needed before the mpc
+                    self.stc.swing_profiles = self.vsa.update_swing_profiles(
+                        self.current_contact, self.stc.swing_time, self.stc.swing_generator, ref_feet_pos
+                    )
         else:
             ref_feet_constraints = LegsAttr(FL=None, FR=None, RL=None, RR=None)
 
@@ -328,6 +358,7 @@ class WBInterface:
                 next_steps_height_enhancement=getattr(
                     self.stc.swing_generator, "reflex_next_steps_height_enhancement", False
                 ),
+                swing_profiles=list(self.stc.swing_profiles),
                 phase_signal=self.pgg.phase_signal,
                 step_freq=self.pgg.step_freq,
                 duty_factor=self.pgg.duty_factor,
@@ -422,6 +453,11 @@ class WBInterface:
         des_foot_pos = LegsAttr(FL=None, FR=None, RL=None, RR=None)
         des_foot_vel = LegsAttr(FL=None, FR=None, RL=None, RR=None)
 
+        if cfg.locomotion_params['visual_foothold_adaptation'] != 'blind' and cfg.mpc_params['type'] != 'kinodynamic':
+            self.stc.swing_profiles = self.vsa.update_swing_profiles(
+                self.current_contact, self.stc.swing_time, self.stc.swing_generator, nmpc_footholds
+            )
+
         # The swing controller is in the end-effector space, except for the kinodynamic mpc that gives directly
         # the references of the joints
         for leg_id, leg_name in enumerate(self.legs_order):
@@ -437,7 +473,8 @@ class WBInterface:
                 )
                 # The mpc replans from the measured joints, so the early stance detector has to compare the foot
                 # with the swing trajectory
-                des_foot_pos[leg_name], _, _ = self.stc.swing_generator.compute_trajectory_references(
+                des_foot_pos[leg_name], _, _ = self.stc.compute_swing_references(
+                    leg_id,
                     self.stc.swing_time[leg_id],
                     self.frg.lift_off_positions[leg_name],
                     nmpc_footholds[leg_name],
@@ -566,5 +603,7 @@ class WBInterface:
         self.rm.reset()
         if cfg.locomotion_params['visual_foothold_adaptation'] != 'blind':
             self.vfa.reset()
+            self.vsa.reset()
+            self.stc.swing_profiles = [None, None, None, None]
         self.current_contact = np.array([1, 1, 1, 1])
         return

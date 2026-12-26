@@ -34,6 +34,8 @@ class SwingTrajectoryController:
         self.joint_velocity_gain_fb = joint_velocity_gain_fb
         self.swing_period = swing_period
         self.swing_time = [0, 0, 0, 0]
+        # Shapes of the swings that avoid the terrain, None if blind (see VisualSwingAdaptation)
+        self.swing_profiles = [None, None, None, None]
 
         self.use_feedback_linearization = True
 
@@ -42,6 +44,15 @@ class SwingTrajectoryController:
     def regenerate_swing_trajectory_generator(self, step_height: float, swing_period: float) -> None:
         self.swing_generator = create_swing_generator(self.generator, swing_period, step_height)
         self.swing_period = swing_period
+
+    def compute_swing_references(
+        self, leg_id, swing_time, lift_off, touch_down, early_stance_hitmoment=-1, early_stance_hitpoint=None
+    ):
+        """Position, velocity and acceleration of the foot, considering the terrain if its swing profile is available."""
+        args = (swing_time, lift_off, touch_down, early_stance_hitmoment, early_stance_hitpoint)
+        if self.swing_profiles[leg_id] is None:
+            return self.swing_generator.compute_trajectory_references(*args)
+        return self.swing_generator.compute_trajectory_references(*args, swing_profile=self.swing_profiles[leg_id])
 
     def compute_swing_control_cartesian_space(
         self, leg_id, q_dot, J, J_dot, lift_off, touch_down, foot_pos, foot_vel, h, mass_matrix, early_stance_hitmoments, early_stance_hitpoints
@@ -68,8 +79,8 @@ class SwingTrajectoryController:
 
         """
         # Compute trajectory references
-        des_foot_pos, des_foot_vel, des_foot_acc = self.swing_generator.compute_trajectory_references(
-            self.swing_time[leg_id], lift_off, touch_down, early_stance_hitmoments, early_stance_hitpoints
+        des_foot_pos, des_foot_vel, des_foot_acc = self.compute_swing_references(
+            leg_id, self.swing_time[leg_id], lift_off, touch_down, early_stance_hitmoments, early_stance_hitpoints
         )
 
         err_pos = des_foot_pos - foot_pos

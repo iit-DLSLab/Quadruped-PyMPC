@@ -112,8 +112,14 @@ def run_simulation(
                          dist_x=resolution_heightmap, dist_y=resolution_heightmap, 
                          mj_model=env.mjModel, mj_data=env.mjData),
         )
+        # Elongated map, placed along each swing to avoid the terrain between the footholds
+        resolution_swing_heightmap = 0.1 * hip_height
+        swing_heightmap = HeightMap(num_rows=31, num_cols=7,
+                                    dist_x=resolution_swing_heightmap, dist_y=resolution_swing_heightmap,
+                                    mj_model=env.mjModel, mj_data=env.mjData)
     else:
         heightmaps = None
+        swing_heightmap = None
 
     # Quadruped PyMPC controller initialization -------------------------------------------------------------
     quadrupedpympc_observables_names = (
@@ -232,6 +238,7 @@ def run_simulation(
                 tau,
                 inertia,
                 env.mjData.contact,
+                swing_heightmap=swing_heightmap,
             )
             # Limit tau between tau_limits
             for leg in ["FL", "FR", "RL", "RR"]:

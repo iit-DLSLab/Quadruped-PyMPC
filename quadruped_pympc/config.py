@@ -279,7 +279,9 @@ locomotion_params = {
     'step_height':                 0.2 * hip_height,  
 
     # Visual Foothold adapatation
+    # With 'height' and 'vfa' also the swings avoid the terrain, with any 'swing_generator'
     "visual_foothold_adaptation":  'blind', #'blind', 'height', 'vfa'
+    'swing_terrain_clearance':     0.08 * hip_height,  # [m] distance between the foot in swing and the terrain
 
     'gait':                       'trot',  # 'trot', 'pace', 'crawl', 'bound', 'full_stance'
     'gait_params':                 {'trot': {'step_freq': 1.4, 'duty_factor': 0.65, 'type': GaitType.TROT.value},
