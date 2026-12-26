@@ -34,8 +34,8 @@ class SwingTrajectoryController:
         self.joint_velocity_gain_fb = joint_velocity_gain_fb
         self.swing_period = swing_period
         self.swing_time = [0, 0, 0, 0]
-        # Shapes of the swings that avoid the terrain, None if blind (see VisualSwingAdaptation)
-        self.swing_profiles = [None, None, None, None]
+        # Generators of each leg that avoid the terrain, None if blind (see VisualSwingAdaptation)
+        self.vision_swing_generators = [None, None, None, None]
 
         self.use_feedback_linearization = True
 
@@ -48,11 +48,11 @@ class SwingTrajectoryController:
     def compute_swing_references(
         self, leg_id, swing_time, lift_off, touch_down, early_stance_hitmoment=-1, early_stance_hitpoint=None
     ):
-        """Position, velocity and acceleration of the foot, considering the terrain if its swing profile is available."""
-        args = (swing_time, lift_off, touch_down, early_stance_hitmoment, early_stance_hitpoint)
-        if self.swing_profiles[leg_id] is None:
-            return self.swing_generator.compute_trajectory_references(*args)
-        return self.swing_generator.compute_trajectory_references(*args, swing_profile=self.swing_profiles[leg_id])
+        """Position, velocity and acceleration of the foot, from the generator that avoids the terrain if there is one."""
+        swing_generator = self.vision_swing_generators[leg_id] or self.swing_generator
+        return swing_generator.compute_trajectory_references(
+            swing_time, lift_off, touch_down, early_stance_hitmoment, early_stance_hitpoint
+        )
 
     def compute_swing_control_cartesian_space(
         self, leg_id, q_dot, J, J_dot, lift_off, touch_down, foot_pos, foot_vel, h, mass_matrix, early_stance_hitmoments, early_stance_hitpoints

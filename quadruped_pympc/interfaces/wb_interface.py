@@ -113,6 +113,7 @@ class WBInterface:
             )
             # Visual swing adaptation, to avoid the terrain between the footholds
             self.vsa = VisualSwingAdaptation(
+                swing_generator=self.stc.swing_generator,
                 max_step_height=cfg.locomotion_params['reflex_max_step_height'],
                 foot_radius=float(self.ik.env.mjModel.geom_size[self.ik.env._feet_geom_id.FL][0]),
                 clearance=cfg.locomotion_params['swing_terrain_clearance'],
@@ -297,8 +298,8 @@ class WBInterface:
                     footholds_adapted=self.vfa.initialized,
                 )
                 if cfg.mpc_params['type'] == 'kinodynamic':
-                    # It follows the swing by itself, so the shape is needed before the mpc
-                    self.stc.swing_profiles = self.vsa.update_swing_profiles(
+                    # It follows the swing by itself, so the generator is needed before the mpc
+                    self.stc.vision_swing_generators = self.vsa.update_swing_generators(
                         self.current_contact, self.stc.swing_time, self.stc.swing_generator, ref_feet_pos
                     )
         else:
@@ -358,7 +359,7 @@ class WBInterface:
                 next_steps_height_enhancement=getattr(
                     self.stc.swing_generator, "reflex_next_steps_height_enhancement", False
                 ),
-                swing_profiles=list(self.stc.swing_profiles),
+                vision_swing_generators=list(self.stc.vision_swing_generators),
                 phase_signal=self.pgg.phase_signal,
                 step_freq=self.pgg.step_freq,
                 duty_factor=self.pgg.duty_factor,
@@ -454,7 +455,7 @@ class WBInterface:
         des_foot_vel = LegsAttr(FL=None, FR=None, RL=None, RR=None)
 
         if cfg.locomotion_params['visual_foothold_adaptation'] != 'blind' and cfg.mpc_params['type'] != 'kinodynamic':
-            self.stc.swing_profiles = self.vsa.update_swing_profiles(
+            self.stc.vision_swing_generators = self.vsa.update_swing_generators(
                 self.current_contact, self.stc.swing_time, self.stc.swing_generator, nmpc_footholds
             )
 
@@ -604,6 +605,6 @@ class WBInterface:
         if cfg.locomotion_params['visual_foothold_adaptation'] != 'blind':
             self.vfa.reset()
             self.vsa.reset()
-            self.stc.swing_profiles = [None, None, None, None]
+            self.stc.vision_swing_generators = [None, None, None, None]
         self.current_contact = np.array([1, 1, 1, 1])
         return

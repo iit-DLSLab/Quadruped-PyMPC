@@ -1136,25 +1136,24 @@ class Acados_NMPC_KinoDynamic:
                     swing_time = swing["swing_time"][leg_id] + times[n]
                     lift_off = swing["lift_off"][leg_id]
                     reflex = (swing["hitmoments"][leg_id], swing["hitpoints"][leg_id])
-                    profile = swing["swing_profiles"][leg_id]
+                    # If there is a map, the swing that avoids the terrain is used
+                    swing_generator = swing["vision_swing_generators"][leg_id] or self.swing_generator
                 else:
                     phase = (swing["phase_signal"][leg_id] + times[n] * step_freq) % 1.0
                     swing_time = max(phase - duty_factor, 0.0) / step_freq
                     lift_off = stance_position
                     reflex = (-1, None)
-                    profile = None
-                # Shape of the swing that avoids the terrain, available only for the swing in execution
-                options = {} if profile is None else {"swing_profile": profile}
+                    swing_generator = self.swing_generator
 
                 if contact[n - 1] == 1 or n == 0:
                     # New swing, take its final point (with a reflex, it is not the reference foothold)
-                    touch_down, _, _ = self.swing_generator.compute_trajectory_references(
-                        swing_period, lift_off, foothold, *reflex, **options
+                    touch_down, _, _ = swing_generator.compute_trajectory_references(
+                        swing_period, lift_off, foothold, *reflex
                     )
                     swing_lift_off = lift_off
                     stance_position = np.ravel(touch_down)
-                position, _, _ = self.swing_generator.compute_trajectory_references(
-                    min(swing_time, swing_period), swing_lift_off, foothold, *reflex, **options
+                position, _, _ = swing_generator.compute_trajectory_references(
+                    min(swing_time, swing_period), swing_lift_off, foothold, *reflex
                 )
                 positions[n] = np.ravel(position)
 

@@ -3,14 +3,8 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 
 from quadruped_pympc import config as cfg
-from quadruped_pympc.helpers.swing_generators.terrain_aware_swing import TerrainAwareSwing
 
-# Shapes of the nominal curve (see createCurve), used to follow the terrain
-_HORIZONTAL_SPLINE = CubicSpline([0.0, 0.25, 0.5, 0.75, 1.0], [0.0, 0.0, 0.5, 1.0, 1.0], bc_type="clamped")
-_VERTICAL_SPLINE = CubicSpline([0.0, 0.25, 0.5, 0.75, 1.0], [0.0, 1 / 1.5, 1.0, 1 / 1.5, 0.0], bc_type="clamped")
-
-
-class SwingTrajectoryGenerator(TerrainAwareSwing):
+class SwingTrajectoryGenerator:
     def __init__(self, step_height: float, swing_period: float) -> None:
         self.step_height = step_height
         self.swing_period = swing_period
@@ -99,22 +93,8 @@ class SwingTrajectoryGenerator(TerrainAwareSwing):
         self._curve_y_acc = self._curve_y_vel.derivative()
         self._curve_z_acc = self._curve_z_vel.derivative()
 
-    @staticmethod
-    def horizontal_shape(s):
-        return _HORIZONTAL_SPLINE(s), _HORIZONTAL_SPLINE(s, 1), _HORIZONTAL_SPLINE(s, 2)
-
-    @staticmethod
-    def vertical_shape(s):
-        # First half of the curve, the apex is at the middle
-        s = np.asarray(s) / 2
-        return _VERTICAL_SPLINE(s), _VERTICAL_SPLINE(s, 1) / 2, _VERTICAL_SPLINE(s, 2) / 4
-
     def compute_trajectory_references(
-        self, swing_time: float, lift_off: np.array, touch_down: np.array, early_stance_hitmoment = -1, early_stance_hitpoint = None, swing_profile = None) -> (np.array, np.array, np.array):
-        if swing_profile is not None and early_stance_hitpoint is None:
-            # Swing that avoids the terrain, see VisualSwingAdaptation. With an early contact the reflex has the priority
-            return self.compute_profile_references(swing_time, touch_down, swing_profile)
-
+        self, swing_time: float, lift_off: np.array, touch_down: np.array, early_stance_hitmoment = -1, early_stance_hitpoint = None) -> (np.array, np.array, np.array):
         if early_stance_hitpoint is not None:
             self.createCurve(early_stance_hitpoint, touch_down, early_stance_hitmoment)
             # self.plot_current_curve(hitmoment)

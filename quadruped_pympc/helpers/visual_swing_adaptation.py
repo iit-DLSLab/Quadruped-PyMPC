@@ -1,20 +1,127 @@
+"""Swings that avoid the terrain, used when the locomotion is not blind.
+
+The swing generators only connect two points with a curve, they do not know the terrain. Here their curve is adapted:
+
+    1. at the lift-off, the terrain between the lift-off and the touchdown is stored (update_swing_terrain)
+    2. many candidate swings are built, by changing when the foot moves horizontally, and when and how high is
+       the apex. Their curve is always the one of the swing generator in use (UnitSwing)
+    3. the candidates are compared with the terrain, and the best one is chosen (choose_swing). It is the one closest
+       to the nominal swing among those that do not touch the terrain
+
+The result is a VisionSwingGenerator, that is used exactly as the other swing generators.
+"""
+
+from dataclasses import dataclass
+
 import numpy as np
 from gym_quadruped.utils.quadruped_utils import LegsAttr
 
-from quadruped_pympc.helpers.swing_generators.terrain_aware_swing import SwingProfile
+
+class UnitSwing:
+    """Curve of a swing generator, without the dimensions of the step.
+
+    It is obtained by asking to the generator a step of 1 m along x: x is the horizontal motion from 0 (lift-off) to
+    1 (touchdown), and z is the vertical one. The curve is sampled only once, so then it is cheap to evaluate.
+    The generator has to put the apex at half of the swing, with a descent symmetric to the rise.
+    """
+
+    def __init__(self, swing_generator, n_samples: int = 201):
+        period = swing_generator.swing_period
+        self.phases = np.linspace(0.0, 1.0, n_samples)
+        lift_off, touch_down = np.array([0.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])
+        samples = np.array([
+            [np.ravel(r) for r in swing_generator.compute_trajectory_references(phase * period, lift_off, touch_down)]
+            for phase in self.phases
+        ])  # (n_samples, 3, 3): position, velocity and acceleration of x, y, z
+        # The derivatives are with respect to the phase, and not to the time
+        samples = samples * np.array([1.0, period, period**2])[None, :, None]
+        self.x = samples[:, :, 0].T
+        self.z = samples[:, :, 2].T / samples[n_samples // 2, 0, 2]
+
+    def horizontal(self, s):
+        """Motion from the lift-off (0) to the touchdown (1), with its two derivatives, for s in [0, 1]."""
+        return [np.interp(s, self.phases, samples) for samples in self.x]
+
+    def vertical(self, s):
+        """Motion from the ground (0) to the apex (1), with its two derivatives, for s in [0, 1]."""
+        # It is the first half of the swing, so s = 1 is the phase 0.5
+        return [np.interp(s / 2, self.phases, samples) / 2**order for order, samples in enumerate(self.z)]
+
+
+@dataclass
+class VisionSwingGenerator:
+    """Swing generator that avoids the terrain, with the curve of the nominal generator.
+
+    The nominal generator is the same for all the swings. This one instead is valid only for one swing of one leg,
+    since it contains its lift-off and the shape chosen for the terrain below it.
+
+    The phases go from 0 (lift-off) to 1 (touchdown).
+    """
+
+    swing_generator: object  # nominal generator, used for the reflexes
+    unit_swing: UnitSwing  # curve of the generator
+    lift_off: np.ndarray  # (3,) world frame, fixed during the swing
+    lift_off_velocity: np.ndarray  # (2,) if not zero, the foot leaves the ground already moving with the base
+    horizontal_start: float  # phase at which the foot starts to move horizontally
+    horizontal_end: float  # phase at which the foot is above the touchdown
+    apex_phase: float
+    apex_height: float  # world frame, center of the foot
+
+    def compute_trajectory_references(
+        self, swing_time, lift_off, touch_down, early_stance_hitmoment=-1, early_stance_hitpoint=None
+    ):
+        """Position, velocity and acceleration (3,) of the foot, as in the swing generators.
+
+        The argument lift_off is used only by the reflexes: this generator starts from its own lift-off.
+        """
+        has_reflex = hasattr(self.swing_generator, 'reflex_max_step_height')  # the bezier generator does not have it
+        if has_reflex and early_stance_hitpoint is not None and early_stance_hitmoment != -1:
+            # The foot hit something unexpected, the reflex of the generator has the priority
+            return self.swing_generator.compute_trajectory_references(
+                swing_time, lift_off, touch_down, early_stance_hitmoment, early_stance_hitpoint
+            )
+
+        period = self.swing_generator.swing_period
+        time = float(np.clip(swing_time, 0.0, period))
+        phase = time / period
+        start, end = self.lift_off, np.asarray(touch_down, dtype=float).reshape(3)
+        position, velocity, acceleration = np.zeros(3), np.zeros(3), np.zeros(3)
+
+        # Horizontal motion, from the lift-off (moving at constant velocity) to the touchdown
+        h, h_dot, h_ddot = self._evaluate(self.unit_swing.horizontal, phase, self.horizontal_start, self.horizontal_end)
+        step = end[0:2] - (start[0:2] + self.lift_off_velocity * time)
+        position[0:2] = start[0:2] + self.lift_off_velocity * time + h * step
+        velocity[0:2] = (1.0 - h) * self.lift_off_velocity + h_dot * step
+        acceleration[0:2] = h_ddot * step - 2.0 * h_dot * self.lift_off_velocity
+
+        # Vertical motion, from the lift-off to the apex, and then to the touchdown. The descent is a rise from the
+        # touchdown reversed in time
+        ground, ground_phase = (start[2], 0.0) if phase <= self.apex_phase else (end[2], 1.0)
+        v, v_dot, v_ddot = self._evaluate(self.unit_swing.vertical, phase, ground_phase, self.apex_phase)
+        position[2] = ground + v * (self.apex_height - ground)
+        velocity[2] = v_dot * (self.apex_height - ground)
+        acceleration[2] = v_ddot * (self.apex_height - ground)
+
+        if swing_time < 0.0 or swing_time > period:
+            velocity, acceleration = np.zeros(3), np.zeros(3)
+        return position, velocity, acceleration
+
+    def _evaluate(self, curve, phase, phase_start, phase_end):
+        """Curve stretched between two phases and constant outside, with its derivatives with respect to the time."""
+        s = (phase - phase_start) / (phase_end - phase_start)
+        if s < 0.0 or s > 1.0:
+            return float(s > 1.0), 0.0, 0.0
+        value, first, second = curve(s)
+        duration = (phase_end - phase_start) * self.swing_generator.swing_period
+        return value, first / duration, second / duration**2
 
 
 class VisualSwingAdaptation:
-    """Shape the swing trajectories on the terrain between the lift-off and the touchdown.
-
-    At the lift-off the terrain under the swing is stored. Then a small set of shapes (how early the foot has to rise,
-    how late it has to come down, when and how high is the apex) is evaluated on it, and the one closest to the
-    nominal swing among those that keep the foot clear of the terrain is chosen. The curve is the one of the swing
-    generator in use (see TerrainAwareSwing).
-    """
+    """Choose the swings that avoid the terrain, see the description at the beginning of this file."""
 
     def __init__(
         self,
+        swing_generator,
         max_step_height: float,
         foot_radius: float,
         clearance: float,
@@ -23,24 +130,28 @@ class VisualSwingAdaptation:
     ):
         """
         Args:
+            swing_generator: generator of the nominal swings
             max_step_height: max height of the apex above the highest between lift-off, touchdown and terrain [m]
             foot_radius: radius of the foot [m]
             clearance: distance to keep between the foot and the terrain, it has to cover the tracking error [m]
-            replan_threshold: displacement of the touchdown that triggers a new choice of the shape [m]
+            replan_threshold: displacement of the touchdown that triggers a new choice of the swing [m]
         """
-        self.legs_order = legs_order
+        self.unit_swing = UnitSwing(swing_generator)
         self.max_step_height = max_step_height
         self.foot_radius = foot_radius
         self.clearance = clearance
         self.replan_threshold = replan_threshold
+        self.legs_order = legs_order
 
-        # Candidates of the horizontal motion: start, end, and if the foot leaves the ground with the base velocity
+        # Candidates of the horizontal motion: start, end, and 1 if the foot leaves the ground with the base velocity
         starts = [(0.0, 1.0), (0.0, 0.0), (0.1, 0.0), (0.2, 0.0), (0.3, 0.0)]
         self.horizontal_candidates = np.array(
             [(start, end, moving) for start, moving in starts for end in (1.0, 0.9, 0.8, 0.7)]
         )
+        # Candidates of the vertical motion: phase of the apex, and number of heights
         self.apex_candidates = np.array([0.3, 0.4, 0.5, 0.6, 0.7])
         self.n_heights = 8
+        # Phases of the swing at which the candidates are compared with the terrain
         self.phases = np.linspace(0.0, 1.0, 31)
 
         self.reset()
@@ -48,7 +159,7 @@ class VisualSwingAdaptation:
     def reset(self):
         self.maps = LegsAttr(FL=None, FR=None, RL=None, RR=None)
         self.lift_off = LegsAttr(FL=None, FR=None, RL=None, RR=None)
-        self.profiles = LegsAttr(FL=None, FR=None, RL=None, RR=None)
+        self.swings = LegsAttr(FL=None, FR=None, RL=None, RR=None)
         self.planned_touch_down = LegsAttr(FL=None, FR=None, RL=None, RR=None)
         self.base_velocity = np.zeros(2)
 
@@ -96,24 +207,30 @@ class VisualSwingAdaptation:
                 ref_feet_pos[leg][2] = self.get_foothold_height(leg, ref_feet_pos[leg])
         return ref_feet_pos
 
-    def update_swing_profiles(self, current_contact, swing_time, swing_generator, touch_down_positions):
-        """Choose the shape of the swings that avoid the terrain.
+    def update_swing_generators(self, current_contact, swing_time, swing_generator, touch_down_positions):
+        """Choose the swings that avoid the terrain.
 
         Args:
             current_contact (np.ndarray): (4,) contact status of the legs
             swing_time (list): time elapsed from the lift-off of each leg [s]
-            swing_generator (TerrainAwareSwing): generator of the swings
+            swing_generator: generator of the nominal swings
             touch_down_positions (LegsAttr): touchdowns in world frame
 
         Returns:
-            list: SwingProfile of each leg, None if it is in stance or if there is no information on the terrain
+            list: VisionSwingGenerator of each leg, None if it is in stance or if there is no information on the terrain
         """
-        profiles = [None] * len(self.legs_order)
+        swings = [None] * len(self.legs_order)
         for leg_id, leg in enumerate(self.legs_order):
-            if current_contact[leg_id] == 0:
+            if current_contact[leg_id] == 1 or self.maps[leg] is None:
+                continue
+            touch_down = np.array(touch_down_positions[leg], dtype=float).reshape(3)
+            planned = self.planned_touch_down[leg]
+            if planned is None or np.linalg.norm(touch_down - planned) >= self.replan_threshold:
                 phase = np.clip(swing_time[leg_id] / swing_generator.swing_period, 0.0, 1.0)
-                profiles[leg_id] = self.update_profile(leg, touch_down_positions[leg], phase, swing_generator)
-        return profiles
+                self.swings[leg] = self.choose_swing(leg, touch_down, phase, swing_generator)
+                self.planned_touch_down[leg] = touch_down
+            swings[leg_id] = self.swings[leg]
+        return swings
 
     # Terrain -----------------------------------------------------------------------------------------------------
     def update_terrain(self, leg, heightmap, lift_off, touch_down, base_yaw, new_swing):
@@ -128,9 +245,9 @@ class VisualSwingAdaptation:
         """
         if new_swing:
             self.lift_off[leg] = np.array(lift_off, dtype=float).reshape(3)
-            self.profiles[leg] = None
+            self.swings[leg] = None
             self.planned_touch_down[leg] = None
-        elif self.lift_off[leg] is None or self._is_inside(leg, touch_down):
+        elif self.maps[leg] is None or self._is_inside(leg, touch_down):
             return
 
         lift_off = self.lift_off[leg]
@@ -179,84 +296,79 @@ class VisualSwingAdaptation:
         return float(self.get_max_height(leg, foothold[0:2], 0.0)) + self.foot_radius
 
     # Swing -------------------------------------------------------------------------------------------------------
-    def update_profile(self, leg, touch_down, phase, swing_generator):
-        """Choose the shape of the swing, if the touchdown moved from the last choice.
+    def choose_swing(self, leg, touch_down, phase, swing_generator):
+        """Compare the candidate swings with the terrain, and choose the best one.
 
         Args:
             leg (str): name of the leg
             touch_down (np.ndarray): (3,) touchdown in world frame
             phase (float): current phase of the swing, in [0, 1]. Only the remaining part is checked
-            swing_generator (TerrainAwareSwing): generator of the swings
+            swing_generator: generator of the nominal swings
 
         Returns:
-            SwingProfile: shape of the swing, None if there is no information on the terrain
+            VisionSwingGenerator: the chosen swing
         """
-        if self.maps[leg] is None or self.lift_off[leg] is None:
-            return None
-        touch_down = np.array(touch_down, dtype=float).reshape(3)
-        planned = self.planned_touch_down[leg]
-        if planned is not None and np.linalg.norm(touch_down - planned) < self.replan_threshold:
-            return self.profiles[leg]
-        self.planned_touch_down[leg] = touch_down
-
-        start = self.lift_off[leg]
+        lift_off = self.lift_off[leg]
         phases = np.concatenate(([phase], self.phases[self.phases > phase]))
 
-        # Horizontal motion and terrain below, (horizontal candidates, phases)
-        t_start, t_end, initial = self.horizontal_candidates.T
-        progress = (phases[None, :] - t_start[:, None]) / (t_end - t_start)[:, None]
-        progress = swing_generator.horizontal_shape(np.clip(progress, 0.0, 1.0))[0]
-        displacement = touch_down[0:2] - start[0:2]
-        # Displacement in the whole swing at the velocity of the base
-        drift = self.base_velocity * swing_generator.swing_period
-        path = progress[..., None] * displacement
-        path = path + (initial[:, None] * phases[None, :] * (1.0 - progress))[..., None] * drift
-        terrain = self.get_max_height(leg, start[0:2] + path, self.foot_radius)
-        # Next to the lift-off and to the touchdown the foot is above its contact point, there is nothing to avoid
-        moving = (np.linalg.norm(path, axis=-1) > 0.01) & (np.linalg.norm(path - displacement, axis=-1) > 0.01)
-        # The clearance is needed only from what is higher than the ground on which the foot leaves or lands
-        ground = np.where(phases <= 0.5, start[2], touch_down[2]) - self.foot_radius
-        taper = np.clip(np.minimum(phases, 1.0 - phases) / 0.2, 0.0, 1.0)
-        clearance = np.where(terrain > ground + 0.2 * self.clearance, self.clearance * taper, 0.0)
-        required = np.where(moving, terrain + self.foot_radius + clearance, -np.inf)
+        # 1. Horizontal paths of the candidates, (horizontal candidates, phases, 2). See VisionSwingGenerator for the formulas
+        start, end, moving = self.horizontal_candidates.T[:, :, None]
+        h, _, _ = self.unit_swing.horizontal(np.clip((phases - start) / (end - start), 0.0, 1.0))
+        step = touch_down[0:2] - lift_off[0:2]
+        base_displacement = moving[..., None] * phases[None, :, None] * self.base_velocity * swing_generator.swing_period
+        path = h[..., None] * step + (1.0 - h[..., None]) * base_displacement
 
-        # Heights of the apex, from the nominal one
-        highest = max(start[2], touch_down[2])
-        nominal = highest + swing_generator.step_height
-        obstacle = np.where(moving, terrain, -np.inf).max() + self.foot_radius
-        heights = np.linspace(nominal, max(highest + swing_generator.step_height, max(highest, obstacle) + self.max_step_height), self.n_heights)
+        # 2. Minimum height of the foot along the paths, (horizontal candidates, phases)
+        terrain = self.get_max_height(leg, lift_off[0:2] + path, self.foot_radius)
+        # The clearance is needed only from what is higher than the ground on which the foot leaves or lands, and it
+        # vanishes at the ends of the swing
+        ground = np.where(phases <= 0.5, lift_off[2], touch_down[2]) - self.foot_radius
+        is_obstacle = terrain > ground + 0.2 * self.clearance
+        clearance = self.clearance * np.clip(np.minimum(phases, 1.0 - phases) / 0.2, 0.0, 1.0)
+        min_height = terrain + self.foot_radius + np.where(is_obstacle, clearance, 0.0)
+        # Above the lift-off and the touchdown there is nothing to avoid, the foot is moving vertically
+        is_vertical = np.minimum(np.linalg.norm(path, axis=-1), np.linalg.norm(path - step, axis=-1)) <= 0.01
+        min_height[is_vertical] = -np.inf
 
-        # Vertical motion, (apex candidates, heights, phases)
-        t_apex = self.apex_candidates[:, None]
-        rising = phases[None, :] <= t_apex
-        shape = np.where(rising, phases / t_apex, (1.0 - phases) / (1.0 - t_apex))
-        shape = swing_generator.vertical_shape(np.clip(shape, 0.0, 1.0))[0]
-        base = np.where(rising, start[2], touch_down[2])
-        z = base[:, None, :] + (heights[None, :, None] - base[:, None, :]) * shape[:, None, :]
+        # 3. Heights of the candidates, (apex candidates, apex heights, phases)
+        highest_ground = max(lift_off[2], touch_down[2])
+        nominal_height = highest_ground + swing_generator.step_height
+        highest_obstacle = np.where(is_vertical, -np.inf, terrain).max() + self.foot_radius
+        max_height = max(nominal_height, max(highest_ground, highest_obstacle) + self.max_step_height)
+        apex_heights = np.linspace(nominal_height, max_height, self.n_heights)
 
-        # The violation dominates, the other terms keep the swing slow, low, and similar to the previous choice.
-        # The costs are (horizontal candidates, apex candidates, heights)
-        violation = np.maximum(required[:, None, None, :] - z[None], 0.0)
-        cost = 100.0 * violation.mean(axis=-1) + 100.0 * violation.max(axis=-1)
-        cost += 2.0 * (heights - nominal)
-        cost += 0.5 * ((self.apex_candidates - 0.5) ** 2)[:, None]
+        apex = self.apex_candidates[:, None]
+        rising = phases <= apex
+        v, _, _ = self.unit_swing.vertical(np.where(rising, phases / apex, (1.0 - phases) / (1.0 - apex)))
+        ground = np.where(rising, lift_off[2], touch_down[2])
+        z = ground[:, None, :] + v[:, None, :] * (apex_heights[None, :, None] - ground[:, None, :])
+
+        # 4. Cost of each combination, (horizontal candidates, apex candidates, apex heights)
+        # Not touching the terrain is what matters most...
+        collision = np.maximum(min_height[:, None, None, :] - z, 0.0)
+        cost = 100.0 * collision.mean(axis=-1) + 100.0 * collision.max(axis=-1)
+        # ...then the swing has to be low, with the apex in the middle, and slow
+        cost += 2.0 * (apex_heights - nominal_height)
+        cost += 0.5 * (apex - 0.5) ** 2
         if len(phases) > 1:
             speed = np.linalg.norm(np.diff(path, axis=1), axis=-1) / np.maximum(np.diff(phases), 1e-3)
             cost += 0.15 * speed.max(axis=-1)[:, None, None]
-        if self.profiles[leg] is not None:
-            previous, _, _ = swing_generator.compute_profile_references(
-                phase * swing_generator.swing_period, touch_down, self.profiles[leg]
-            )
-            cost += 10.0 * np.linalg.norm(start[0:2] + path[:, 0] - previous[0:2], axis=-1)[:, None, None]
-            cost += 10.0 * np.abs(z[:, :, 0] - previous[2])
+        # ...and if the foot is already flying, the reference must not jump
+        if self.swings[leg] is not None:
+            time = phase * swing_generator.swing_period
+            current, _, _ = self.swings[leg].compute_trajectory_references(time, lift_off, touch_down)
+            cost += 10.0 * np.linalg.norm(lift_off[0:2] + path[:, 0] - current[0:2], axis=-1)[:, None, None]
+            cost += 10.0 * np.abs(z[:, :, 0] - current[2])
 
-        horizontal, apex, height = np.unravel_index(np.argmin(cost), cost.shape)
-        self.profiles[leg] = SwingProfile(
-            lift_off=start,
-            lift_off_velocity=initial[horizontal] * self.base_velocity,
-            horizontal_start=float(t_start[horizontal]),
-            horizontal_end=float(t_end[horizontal]),
-            apex_phase=float(self.apex_candidates[apex]),
-            apex_height=float(heights[height]),
+        best_horizontal, best_apex, best_height = np.unravel_index(np.argmin(cost), cost.shape)
+        start, end, moving = self.horizontal_candidates[best_horizontal]
+        return VisionSwingGenerator(
+            swing_generator=swing_generator,
+            unit_swing=self.unit_swing,
+            lift_off=lift_off,
+            lift_off_velocity=moving * self.base_velocity,
+            horizontal_start=start,
+            horizontal_end=end,
+            apex_phase=self.apex_candidates[best_apex],
+            apex_height=apex_heights[best_height],
         )
-        return self.profiles[leg]

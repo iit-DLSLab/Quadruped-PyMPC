@@ -1,10 +1,8 @@
 import matplotlib.pyplot as plt
 import numpy as np
 
-from quadruped_pympc.helpers.swing_generators.terrain_aware_swing import TerrainAwareSwing
 
-
-class SwingTrajectoryGenerator(TerrainAwareSwing):
+class SwingTrajectoryGenerator:
     def __init__(self, step_height: float, swing_period: float) -> None:
         self.step_height = step_height
         self.swing_period = swing_period
@@ -77,29 +75,9 @@ class SwingTrajectoryGenerator(TerrainAwareSwing):
         local_time = swing_time if swing_time <= self.half_swing_period else swing_time - self.half_swing_period
         return local_time, cp1, cp2, cp3, cp4
 
-    @staticmethod
-    def horizontal_shape(s):
-        # The two halves have the control points (0, 0, 0, 1/2) and (1/2, 1, 1, 1)
-        first_half = s <= 0.5
-        r = np.where(first_half, s, 1 - np.asarray(s))
-        return (
-            np.where(first_half, 4 * r**3, 1 - 4 * r**3),
-            12 * r**2,
-            np.where(first_half, 24 * r, -24 * r),
-        )
-
-    @staticmethod
-    def vertical_shape(s):
-        # Control points (0, 0, 1, 1)
-        return s**2 * (3 - 2 * s), 6 * s * (1 - s), 6 - 12 * s
-
     def compute_trajectory_references(
-        self, swing_time: float, lift_off: np.ndarray, touch_down: np.ndarray, early_stance_hitmoment = -1, early_stance_hitpoint = None, swing_profile = None
+        self, swing_time: float, lift_off: np.ndarray, touch_down: np.ndarray, early_stance_hitmoment = -1, early_stance_hitpoint = None
     ) -> (np.ndarray, np.ndarray, np.ndarray):
-        if swing_profile is not None:
-            # Swing that avoids the terrain, see VisualSwingAdaptation
-            return self.compute_profile_references(swing_time, touch_down, swing_profile)
-
         bezier_swing_time, cp1, cp2, cp3, cp4 = self.compute_control_points(
             swing_time, lift_off.squeeze(), touch_down.squeeze()
         )

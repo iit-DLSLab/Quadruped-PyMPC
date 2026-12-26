@@ -2,10 +2,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from quadruped_pympc import config as cfg
-from quadruped_pympc.helpers.swing_generators.terrain_aware_swing import TerrainAwareSwing
 
 
-class SwingTrajectoryGenerator(TerrainAwareSwing):
+class SwingTrajectoryGenerator:
     """Generate a Cartesian swing using two cubic Hermite polynomials.
 
     Each segment occupies half of the swing: lift-off to apex, then apex to
@@ -154,36 +153,21 @@ class SwingTrajectoryGenerator(TerrainAwareSwing):
         # Reset the local clock for the descending segment, without wrapping the touchdown time.
         return local_time - half_duration, half_duration, apex, end, apex_velocity, np.zeros(3)
 
-    @staticmethod
-    def horizontal_shape(s):
-        # Same cubic of compute_control_points
-        return s**2 * (3 - 2 * s), 6 * s * (1 - s), 6 - 12 * s
-
-    @staticmethod
-    def vertical_shape(s):
-        # Cubic Hermite with zero velocity at the ends
-        return s**2 * (3 - 2 * s), 6 * s * (1 - s), 6 - 12 * s
-
     def compute_trajectory_references(
         self, swing_time: float, lift_off: np.ndarray, touch_down: np.ndarray,
-        early_stance_hitmoment=-1, early_stance_hitpoint=None, swing_profile=None,
+        early_stance_hitmoment=-1, early_stance_hitpoint=None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Evaluate two C1 cubic Hermite segments and their time derivatives.
 
         Velocity is zero at lift-off and touchdown, and its z component is
         zero at the apex. Vertical acceleration may jump at the apex when
         endpoint heights differ. If early_stance_hitpoint is given, the swing
-        is replanned from the hit point (reflex). Otherwise, if swing_profile is
-        given (see VisualSwingAdaptation), the swing follows it to avoid the terrain.
+        is replanned from the hit point (reflex).
         Times outside the swing interval hold the corresponding endpoint.
 
         Returns three (3,) arrays: position [m], velocity [m/s], and
         acceleration [m/s^2], all expressed in the input coordinate frame.
         """
-        reflex = early_stance_hitpoint is not None and early_stance_hitmoment != -1
-        if swing_profile is not None and not reflex:
-            return self.compute_profile_references(swing_time, touch_down, swing_profile)
-
         # Shift time to the beginning of the active segment: tau = t - t_s.
         # T is the SEGMENT duration, not the total swing period.
         tau, T, q_s, q_f, q_dot_s, q_dot_f = self.compute_control_points(
