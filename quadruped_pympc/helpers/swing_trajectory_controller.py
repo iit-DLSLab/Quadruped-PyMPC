@@ -1,6 +1,17 @@
 import numpy as np
 
 
+def create_swing_generator(generator: str, swing_period: float, step_height: float):
+    """Create the swing trajectory generator: 'scipy', 'hermite', otherwise the bezier one."""
+    if generator == "scipy":
+        from .swing_generators.scipy_swing_trajectory_generator import SwingTrajectoryGenerator
+    elif generator == "hermite":
+        from .swing_generators.cubic_hermite_swing_trajectory_generator import SwingTrajectoryGenerator
+    else:
+        from .swing_generators.cubic_bezier_swing_trajectory_generator import SwingTrajectoryGenerator
+    return SwingTrajectoryGenerator(swing_period=swing_period, step_height=step_height)
+
+
 class SwingTrajectoryController:
     def __init__(
         self,
@@ -9,21 +20,18 @@ class SwingTrajectoryController:
         position_gain_fb: np.ndarray,
         velocity_gain_fb: np.ndarray,
         generator: str,
+        joint_position_gain_fb: float = 40.0,
+        joint_velocity_gain_fb: float = 2.0,
     ) -> None:
         self.generator = generator
 
-        if self.generator == "scipy":
-            from .swing_generators.scipy_swing_trajectory_generator import SwingTrajectoryGenerator
-            self.swing_generator = SwingTrajectoryGenerator(swing_period=swing_period, step_height=step_height)
-        elif self.generator == "hermite":
-            from .swing_generators.cubic_hermite_swing_trajectory_generator import SwingTrajectoryGenerator
-            self.swing_generator = SwingTrajectoryGenerator(swing_period=swing_period, step_height=step_height)
-        else:
-            from .swing_generators.cubic_bezier_swing_trajectory_generator import SwingTrajectoryGenerator
-            self.swing_generator = SwingTrajectoryGenerator(swing_period=swing_period, step_height=step_height)
+        self.swing_generator = create_swing_generator(self.generator, swing_period, step_height)
 
         self.position_gain_fb = position_gain_fb
         self.velocity_gain_fb = velocity_gain_fb
+        # Gains of the swing controller in joint space, [Nm/rad] and [Nms/rad]
+        self.joint_position_gain_fb = joint_position_gain_fb
+        self.joint_velocity_gain_fb = joint_velocity_gain_fb
         self.swing_period = swing_period
         self.swing_time = [0, 0, 0, 0]
 
@@ -32,16 +40,7 @@ class SwingTrajectoryController:
         self.rising_edge_detected = False
 
     def regenerate_swing_trajectory_generator(self, step_height: float, swing_period: float) -> None:
-        if self.generator == "scipy":
-            from .swing_generators.scipy_swing_trajectory_generator import SwingTrajectoryGenerator
-            self.swing_generator = SwingTrajectoryGenerator(swing_period=swing_period, step_height=step_height)
-        elif self.generator == "hermite":
-            from .swing_generators.cubic_hermite_swing_trajectory_generator import SwingTrajectoryGenerator
-            self.swing_generator = SwingTrajectoryGenerator(swing_period=swing_period, step_height=step_height)
-        else:
-            from .swing_generators.cubic_bezier_swing_trajectory_generator import SwingTrajectoryGenerator
-            self.swing_generator = SwingTrajectoryGenerator(swing_period=swing_period, step_height=step_height)
-        
+        self.swing_generator = create_swing_generator(self.generator, swing_period, step_height)
         self.swing_period = swing_period
 
     def compute_swing_control_cartesian_space(
@@ -95,26 +94,25 @@ class SwingTrajectoryController:
     def compute_swing_control_joint_space(
         self, nmpc_joints_pos, nmpc_joints_vel, nmpc_joints_acc, qpos, qvel, legs_mass_matrix, legs_qfrc_bias
     ):
-        error_position = nmpc_joints_pos - qpos
-        error_position = error_position.reshape((3,))
+        """PD on the joints of a swing leg, with the references of the kinodynamic mpc.
 
-        error_velocity = nmpc_joints_vel - qvel
-        error_velocity = error_velocity.reshape((3,))
+        Args:
+            nmpc_joints_pos, nmpc_joints_vel, nmpc_joints_acc: (3,) joints references
+            qpos, qvel: (3,) measured joints positions and velocities
+            legs_mass_matrix: (3, 3) mass matrix of the leg
+            legs_qfrc_bias: (3,) gravity, coriolis and centrifugal torques
 
-        accelleration = nmpc_joints_acc
-        accelleration = accelleration.reshape((3,))
-        
+        Returns:
+            (3,) joint torques
+        """
+        error_position = (nmpc_joints_pos - qpos).reshape((3,))
+        error_velocity = (nmpc_joints_vel - qvel).reshape((3,))
 
-        tau_swing = self.position_gain_fb * error_position + self.velocity_gain_fb * error_velocity
-        # Feedback linearization
+        tau_swing = self.joint_position_gain_fb * error_position + self.joint_velocity_gain_fb * error_velocity
         if self.use_feedback_linearization:
-            tau_swing += (
-                legs_mass_matrix
-                @ (accelleration + self.position_gain_fb * error_position + self.velocity_gain_fb * error_velocity)
-                + legs_qfrc_bias
-            )
-        
-        return tau_swing, None, None
+            tau_swing += legs_mass_matrix @ nmpc_joints_acc.reshape((3,)) + legs_qfrc_bias
+
+        return tau_swing
 
     def update_swing_time(self, current_contact, legs_order, dt):
         for leg_id, leg_name in enumerate(legs_order):

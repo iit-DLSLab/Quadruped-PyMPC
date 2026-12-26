@@ -192,7 +192,7 @@ def run_simulation(
             # Idx of the leg
             legs_qvel_idx = env.legs_qvel_idx  # leg_name: [idx1, idx2, idx3] ...
             legs_qpos_idx = env.legs_qpos_idx  # leg_name: [idx1, idx2, idx3] ...
-            joints_pos = LegsAttr(FL=legs_qvel_idx.FL, FR=legs_qvel_idx.FR, RL=legs_qvel_idx.RL, RR=legs_qvel_idx.RR)
+            joints_pos = LegsAttr(**{leg: qpos[legs_qpos_idx[leg]] for leg in legs_order})
 
             # Get Centrifugal, Coriolis, Gravity, Friction for the swing controller
             legs_mass_matrix = env.legs_mass_matrix

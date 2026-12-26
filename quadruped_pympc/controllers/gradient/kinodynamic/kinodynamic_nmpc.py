@@ -9,12 +9,14 @@ import os
 import casadi as cs
 import numpy as np
 import scipy.linalg
-from liecasadi import SO3
 from acados_template import AcadosOcp, AcadosOcpSolver
 
 import quadruped_pympc.config as config
 
-from .kinodynamic_model import KinoDynamic_Model
+from quadruped_pympc.helpers.swing_trajectory_controller import create_swing_generator
+
+from . import kinodynamic_model
+from .kinodynamic_model import LEGS_ORDER, KinoDynamic_Model
 
 
 # Class for the Acados NMPC, the model is in another file!
@@ -33,20 +35,47 @@ class Acados_NMPC_KinoDynamic:
 
         self.use_DDP = config.mpc_params["use_DDP"]
 
+        # Scale of the residual on the velocities of the feet in stance (no slip), wrt the one of the feet in swing
+        self.no_slip_scale = 10.0
+
+        self.verbose = config.mpc_params["verbose"]
+
         self.previous_status = -1
         self.previous_contact_sequence = np.zeros((4, self.horizon))
         self.optimal_next_state = np.zeros((24,))
         self.previous_optimal_GRF = np.zeros((12,))
+        self.previous_optimal_joints = None  # joints position and velocity of the last converged solution
+
+        # If True, the next solve starts from the current state and the reference forces. With all the joints
+        # at zero the knees are stretched, and the linearization of the kinematics is singular
+        self.initialize_guess = True
 
         # For centering the variable around 0, 0, 0 (World frame)
         self.initial_base_position = np.array([0, 0, 0])
         self.previous_yaw = None
+
+        # Swing trajectories, to compute the reference of the feet along the horizon. The timing is the one of the gait
+        self.swing_generator = None
 
         # Create the class of the centroidal model and instantiate the acados model
         self.centroidal_model = KinoDynamic_Model()
         acados_model = self.centroidal_model.export_robot_model()
         self.states_dim = acados_model.x.size()[0]
         self.inputs_dim = acados_model.u.size()[0]
+
+        # Numerical forward kinematics, to recover the footholds from the predicted state
+        base_offset = cs.SX.sym("base_offset", 3, 1)
+        feet_positions, _ = self.centroidal_model.compute_feet_kinematics(
+            self.centroidal_model.states, cs.SX.zeros(12, 1), base_offset, cs.SX.eye(3)
+        )
+        self.feet_positions_fun = cs.Function(
+            "feet_positions", [self.centroidal_model.states, base_offset], [cs.horzcat(*feet_positions).T]
+        )
+
+        # Numerical inertia of the predicted stages (all but the first, that has the measured one)
+        joints = cs.SX.sym("joints", 12, 1)
+        inertia = self.centroidal_model.composite_inertia_fun(joints)[2]
+        self.stages_inertia_fun = cs.Function("inertia", [joints], [cs.vec(inertia)]).map(self.horizon - 1)
 
         # Create the acados ocp solver
         self.ocp = self.create_ocp_solver_description(acados_model)
@@ -76,7 +105,6 @@ class Acados_NMPC_KinoDynamic:
         ocp.model = acados_model
         nx = self.states_dim
         nu = self.inputs_dim
-        ny = nx + nu
 
         # Set dimensions
         ocp.dims.N = self.horizon
@@ -86,41 +114,34 @@ class Acados_NMPC_KinoDynamic:
         ocp.cost.cost_type = "NONLINEAR_LS"
         ocp.cost.cost_type_e = "NONLINEAR_LS"
 
-        ocp.model.cost_y_expr = cs.vertcat(
-            ocp.model.x[0:12],
-            self.centroidal_model.foot_position_fl,
-            self.centroidal_model.foot_position_fr,
-            self.centroidal_model.foot_position_rl,
-            self.centroidal_model.foot_position_rr,
-            ocp.model.u,
-            ocp.model.x[12:24],
-        )
-        ocp.model.cost_y_expr_e = cs.vertcat(
-            ocp.model.x[0:12],
-            self.centroidal_model.foot_position_fl,
-            self.centroidal_model.foot_position_fr,
-            self.centroidal_model.foot_position_rl,
-            self.centroidal_model.foot_position_rr,
-            ocp.model.x[12:24],
-        )
+        # The velocities of the feet in stance are weighted more, since they are the no slip condition
+        model = self.centroidal_model
+        feet_positions = [
+            model.foot_position_fl, model.foot_position_fr, model.foot_position_rl, model.foot_position_rr
+        ]
+        feet_velocities = [
+            (1 + stance * (self.no_slip_scale - 1)) * foot_velocity
+            for stance, foot_velocity in (
+                (model.stanceFL, model.foot_velocity_fl),
+                (model.stanceFR, model.foot_velocity_fr),
+                (model.stanceRL, model.foot_velocity_rl),
+                (model.stanceRR, model.foot_velocity_rr),
+            )
+        ]
 
-        ny = nx + 12 + nu
-        ny_e = nx + 12
+        # The order should be equal to the one of the weights in set_weight and of yref in compute_control:
+        # base (12), feet positions (12), joints positions (12), joints velocities (12), GRFs (12), feet velocities (12)
+        ocp.model.cost_y_expr_e = cs.vertcat(ocp.model.x[0:12], *feet_positions, ocp.model.x[12:24])
+        ocp.model.cost_y_expr = cs.vertcat(ocp.model.cost_y_expr_e, ocp.model.u, *feet_velocities)
+
+        self.ny = ocp.model.cost_y_expr.shape[0]
+        self.ny_e = ocp.model.cost_y_expr_e.shape[0]
 
         ocp.cost.W_e = Q_mat
         ocp.cost.W = scipy.linalg.block_diag(Q_mat, R_mat)
 
-        ocp.cost.Vx = np.zeros((ny, nx))
-        ocp.cost.Vx[:nx, :nx] = np.eye(nx)
-
-        Vu = np.zeros((ny, nu))
-        Vu[nx : nx + nu, 0:nu] = np.eye(nu)
-        ocp.cost.Vu = Vu
-
-        ocp.cost.Vx_e = np.eye(nx)
-
-        ocp.cost.yref = np.zeros((ny,))
-        ocp.cost.yref_e = np.zeros((ny_e,))
+        ocp.cost.yref = np.zeros((self.ny,))
+        ocp.cost.yref_e = np.zeros((self.ny_e,))
 
         # Set friction and foothold constraints
         expr_h_friction, self.constr_uh_friction, self.constr_lh_friction = self.create_friction_cone_constraints()
@@ -128,9 +149,10 @@ class Acados_NMPC_KinoDynamic:
         ocp.model.con_h_expr = expr_h_friction
         ocp.constraints.uh = self.constr_uh_friction
         ocp.constraints.lh = self.constr_lh_friction
-        # ocp.model.con_h_expr_0 = expr_h_friction
-        # ocp.constraints.uh_0 = self.constr_uh_friction
-        # ocp.constraints.lh_0 = self.constr_lh_friction
+        # At the first stage the state is fixed, so we have only the friction cone
+        ocp.model.con_h_expr_0 = expr_h_friction
+        ocp.constraints.uh_0 = self.constr_uh_friction
+        ocp.constraints.lh_0 = self.constr_lh_friction
         nsh = expr_h_friction.shape[0]
         nsh_state_constraint_start = copy.copy(nsh)
 
@@ -154,19 +176,6 @@ class Acados_NMPC_KinoDynamic:
             ocp.constraints.lh = np.concatenate((ocp.constraints.lh, self.constr_lh_support_polygon))
             nsh += expr_h_support_polygon.shape[0]
             self.nsh_stability_end = copy.copy(nsh)
-
-        self.nsh_foot_vel_start = copy.copy(nsh)
-
-        expr_h_foot_vel, self.constr_uh_foot_vel, self.constr_lh_foot_vel = self.create_foot_vel_constraints()
-        ocp.model.con_h_expr = cs.vertcat(ocp.model.con_h_expr, expr_h_foot_vel)
-        ocp.constraints.uh = np.concatenate((ocp.constraints.uh, self.constr_uh_foot_vel))
-        ocp.constraints.lh = np.concatenate((ocp.constraints.lh, self.constr_lh_foot_vel))
-
-        ocp.model.con_h_expr_0 = cs.vertcat(expr_h_friction, expr_h_foot_vel)
-        ocp.constraints.uh_0 = np.concatenate((self.constr_uh_friction, self.constr_uh_foot_vel))
-        ocp.constraints.lh_0 = np.concatenate((self.constr_lh_friction, self.constr_lh_foot_vel))
-
-        nsh += expr_h_foot_vel.shape[0]
 
         nsh_state_constraint_end = copy.copy(nsh)
 
@@ -208,8 +217,9 @@ class Acados_NMPC_KinoDynamic:
         init_base_position = np.array([0, 0, 0])
         init_base_yaw = np.array([0])
         init_external_wrench = np.array([0, 0, 0, 0, 0, 0])
-        init_inertia = np.ones((9,))
+        init_inertia = config.inertia.reshape((9,))
         init_mass = np.array([config.mass])
+        init_base_offset = np.zeros((3,))
 
         ocp.parameter_values = np.concatenate(
             (
@@ -221,6 +231,7 @@ class Acados_NMPC_KinoDynamic:
                 init_external_wrench,
                 init_inertia,
                 init_mass,
+                init_base_offset,
             )
         )
 
@@ -295,51 +306,15 @@ class Acados_NMPC_KinoDynamic:
 
         return ocp
 
-    def create_foot_vel_constraints(self) -> None:
-        qvel_joints_FL = self.centroidal_model.inputs[0:3]
-        qvel_joints_FR = self.centroidal_model.inputs[3:6]
-        qvel_joints_RL = self.centroidal_model.inputs[6:9]
-        qvel_joints_RR = self.centroidal_model.inputs[9:12]
-
-        joint_position = self.centroidal_model.states[12:24]
-        com_position = self.centroidal_model.states[0:3]
-        com_velocity = self.centroidal_model.states[3:6]
-        com_angular_velocity = self.centroidal_model.states[9:12]
-        roll = self.centroidal_model.states[6]
-        pitch = self.centroidal_model.states[7]
-        yaw = self.centroidal_model.states[8]
-        b_R_w = self.centroidal_model.compute_b_R_w(roll, pitch, yaw)
-        H = cs.SX.eye(4)
-        H[0:3, 0:3] = b_R_w.T
-        H[0:3, 3] = com_position
-
-        qvel = cs.vertcat(
-            com_velocity, com_angular_velocity, qvel_joints_FL, qvel_joints_FR, qvel_joints_RL, qvel_joints_RR
-        )
-
-        # breakpoint()
-
-        foot_vel_FL = self.centroidal_model.jacobian_FL_fun(H, joint_position)[0:3, :] @ qvel  # qvel_FL
-        foot_vel_FR = self.centroidal_model.jacobian_FR_fun(H, joint_position)[0:3, :] @ qvel  # qvel_FR
-        foot_vel_RL = self.centroidal_model.jacobian_RL_fun(H, joint_position)[0:3, :] @ qvel  # qvel_RL
-        foot_vel_RR = self.centroidal_model.jacobian_RR_fun(H, joint_position)[0:3, :] @ qvel  # qvel_RR
-
-        ub = np.ones(12) * 1000
-        lb = -np.ones(12) * 1000
-
-        Jb = cs.vertcat(foot_vel_FL, foot_vel_FR, foot_vel_RL, foot_vel_RR)
-
-        return Jb, ub, lb
-
     # Create a constraint for  stability (COM, ZMP or CP inside support polygon)
     def create_stability_constraints(self) -> None:
         base_w = self.centroidal_model.states[0:3]
         base_vel_w = self.centroidal_model.states[3:6]
 
-        FL = self.centroidal_model.foot_position_fl
-        FR = self.centroidal_model.foot_position_fr
-        RL = self.centroidal_model.foot_position_rl
-        RR = self.centroidal_model.foot_position_rr
+        FL = cs.SX(self.centroidal_model.foot_position_fl)  # copy, it is modified below
+        FR = cs.SX(self.centroidal_model.foot_position_fr)  # copy, it is modified below
+        RL = cs.SX(self.centroidal_model.foot_position_rl)  # copy, it is modified below
+        RR = cs.SX(self.centroidal_model.foot_position_rr)  # copy, it is modified below
 
         # yaw = self.centroidal_model.base_yaw[0]
         yaw = self.centroidal_model.states[8]
@@ -469,20 +444,20 @@ class Acados_NMPC_KinoDynamic:
         base = self.centroidal_model.base_position[0:3]
 
         foot_position_fl = cs.SX.zeros(3, 1)
-        foot_position_fl[0:2] = h_R_w @ cs.vertcat(self.centroidal_model.foot_position_fl - base[0:2])
-        foot_position_fl[2] = self.centroidal_model.states[14]
+        foot_position_fl[0:2] = h_R_w @ (self.centroidal_model.foot_position_fl[0:2] - base[0:2])
+        foot_position_fl[2] = self.centroidal_model.foot_position_fl[2]
 
         foot_position_fr = cs.SX.zeros(3, 1)
-        foot_position_fr[0:2] = h_R_w @ cs.vertcat(self.centroidal_model.foot_position_fr - base[0:2])
-        foot_position_fr[2] = self.centroidal_model.states[17]
+        foot_position_fr[0:2] = h_R_w @ (self.centroidal_model.foot_position_fr[0:2] - base[0:2])
+        foot_position_fr[2] = self.centroidal_model.foot_position_fr[2]
 
         foot_position_rl = cs.SX.zeros(3, 1)
-        foot_position_rl[0:2] = h_R_w @ cs.vertcat(self.centroidal_model.foot_position_rl - base[0:2])
-        foot_position_rl[2] = self.centroidal_model.states[20]
+        foot_position_rl[0:2] = h_R_w @ (self.centroidal_model.foot_position_rl[0:2] - base[0:2])
+        foot_position_rl[2] = self.centroidal_model.foot_position_rl[2]
 
         foot_position_rr = cs.SX.zeros(3, 1)
-        foot_position_rr[0:2] = h_R_w @ cs.vertcat(self.centroidal_model.foot_position_rr - base[0:2])
-        foot_position_rr[2] = self.centroidal_model.states[23]
+        foot_position_rr[0:2] = h_R_w @ (self.centroidal_model.foot_position_rr[0:2] - base[0:2])
+        foot_position_rr[2] = self.centroidal_model.foot_position_rr[2]
 
         Jbu = cs.vertcat(foot_position_fl, foot_position_fr, foot_position_rl, foot_position_rr)
         return Jbu, ubu, lbu
@@ -567,11 +542,16 @@ class Acados_NMPC_KinoDynamic:
         Q_base_angle = np.array([500, 500, 0])  # roll, pitch, yaw
         Q_base_angle_rates = np.array([20, 20, 50])  # roll_rate, pitch_rate, yaw_rate
 
-        Q_foot_pos = np.array([300, 300, 30000])  # f_x, f_y, f_z (should be 4 times this, once per foot)
+        Q_foot_pos = np.array([300, 300, 300])  # f_x, f_y, f_z (should be 4 times this, once per foot)
 
-        Q_joint_angle = np.array([0.1, 0.1, 0.1])
+        # Small, but without it the solution is badly conditioned when the legs are far from the nominal posture
+        Q_joint_angle = np.array([1.0, 1.0, 1.0])
 
         R_joint_vel = np.array([0.0001, 0.0001, 0.0001])
+        if not kinodynamic_model.use_centroidal_model:
+            # Otherwise the legs are moved to steer the base with their momentum, and the robot falls
+            R_joint_vel = np.array([0.01, 0.01, 0.01])
+        R_foot_vel = np.array([1.0, 1.0, 1.0])  # v_x, v_y, v_z (4 times this, once per foot)
         if config.robot == "hyqreal":
             R_foot_force = np.array(
                 [0.00001, 0.00001, 0.00001]
@@ -609,6 +589,10 @@ class Acados_NMPC_KinoDynamic:
                     R_foot_force,
                     R_foot_force,
                     R_foot_force,
+                    R_foot_vel,
+                    R_foot_vel,
+                    R_foot_vel,
+                    R_foot_vel,
                 )
             )
         )
@@ -623,6 +607,8 @@ class Acados_NMPC_KinoDynamic:
             build=False,
             generate=False,
         )
+        self.previous_optimal_joints = None
+        self.initialize_guess = True
 
     def set_stage_constraint(self, constraint, state, reference, contact_sequence, h_R_w, stance_proximity=None):
         """
@@ -918,6 +904,12 @@ class Acados_NMPC_KinoDynamic:
             # Concatenate the friction and foothold constraint
             ub_foot = copy.deepcopy(np.concatenate((ub_foot_FL, ub_foot_FR, ub_foot_RL, ub_foot_RR)))
             lb_foot = copy.deepcopy(np.concatenate((lb_foot_FL, lb_foot_FR, lb_foot_RL, lb_foot_RR)))
+            # Here the foot moves along the whole swing, and not directly on the foothold as in the centroidal models,
+            # so its position is constrained only when it is in stance
+            for leg_id in range(4):
+                if contact_sequence[leg_id][j] == 0:
+                    ub_foot[3 * leg_id : 3 * leg_id + 3] = 1000
+                    lb_foot[3 * leg_id : 3 * leg_id + 3] = -1000
             if self.use_foothold_constraints:
                 ub_total = np.concatenate((ub_friction, ub_foot))
                 lb_total = np.concatenate((lb_friction, lb_foot))
@@ -1058,33 +1050,15 @@ class Acados_NMPC_KinoDynamic:
                 ub_total = np.concatenate((ub_total, ub_support))
                 lb_total = np.concatenate((lb_total, lb_support))
 
-            # No slip constraint
-            ub_no_slip_foot_vel = self.constr_uh_foot_vel
-            ub_no_slip_foot_vel[0:3] = ub_no_slip_foot_vel[0:3] * (1 - contact_sequence[0, j])
-            ub_no_slip_foot_vel[3:6] = ub_no_slip_foot_vel[3:6] * (1 - contact_sequence[1, j])
-            ub_no_slip_foot_vel[6:9] = ub_no_slip_foot_vel[6:9] * (1 - contact_sequence[2, j])
-            ub_no_slip_foot_vel[9:12] = ub_no_slip_foot_vel[9:12] * (1 - contact_sequence[3, j])
-
-            lb_no_slip_foot_vel = self.constr_lh_foot_vel
-            lb_no_slip_foot_vel[0:3] = lb_no_slip_foot_vel[0:3] * (1 - contact_sequence[0, j])
-            lb_no_slip_foot_vel[3:6] = lb_no_slip_foot_vel[3:6] * (1 - contact_sequence[1, j])
-            lb_no_slip_foot_vel[6:9] = lb_no_slip_foot_vel[6:9] * (1 - contact_sequence[2, j])
-            lb_no_slip_foot_vel[9:12] = lb_no_slip_foot_vel[9:12] * (1 - contact_sequence[3, j])
-
-            ub_total = np.concatenate((ub_friction, ub_no_slip_foot_vel))
-            lb_total = np.concatenate((lb_friction, lb_no_slip_foot_vel))
-
-            # print("j", j)
-            # self.acados_ocp_solver.constraints_set(j, "uh", ub_total)
-            # self.acados_ocp_solver.constraints_set(j, "lh", lb_total)
-
+            if self.use_DDP:
+                pass  # the constraints are translated to penalties in the cost, their bounds are fixed
             # Only friction costraints at the beginning
-            # if(j == 0):
-            #    self.acados_ocp_solver.constraints_set(j, "uh", ub_friction)
-            #    self.acados_ocp_solver.constraints_set(j, "lh", lb_friction)
-            # if(j > 0):
-            #    self.acados_ocp_solver.constraints_set(j, "uh", ub_total)
-            #    self.acados_ocp_solver.constraints_set(j, "lh", lb_total)
+            elif j == 0:
+                self.acados_ocp_solver.constraints_set(j, "uh", ub_friction)
+                self.acados_ocp_solver.constraints_set(j, "lh", lb_friction)
+            else:
+                self.acados_ocp_solver.constraints_set(j, "uh", ub_total)
+                self.acados_ocp_solver.constraints_set(j, "lh", lb_total)
 
             # save the constraint for logging
             self.upper_bound[j] = ub_total.tolist()
@@ -1112,6 +1086,83 @@ class Acados_NMPC_KinoDynamic:
         #    print("###WARNING: error in setting the constraints")
 
         return
+
+    def compute_feet_trajectory_reference(self, state, reference, contact_sequence) -> dict:
+        """
+        Sample the feet trajectories (stance and swing) on the nodes of the horizon.
+
+        Args:
+            state (dict): Current state of the system.
+            reference (dict): Reference state of the system, with the footholds and the status of the swing.
+            contact_sequence (numpy.ndarray): Array representing the contact sequence.
+
+        Returns:
+            dict: ref_foot_swing_* and ref_foot_swing_vel_*, arrays of shape (horizon + 1, 3) with the positions
+                and the velocities of the feet in world frame.
+        """
+        swing = reference["swing_status"]
+        step_freq, duty_factor = swing["step_freq"], swing["duty_factor"]
+        swing_period = (1 - duty_factor) / step_freq
+        if self.swing_generator is None or self.swing_generator.swing_period != swing_period:
+            self.swing_generator = create_swing_generator(
+                config.locomotion_params['swing_generator'], swing_period, config.locomotion_params['step_height']
+            )
+        self.swing_generator.reflex_next_steps_height_enhancement = swing["next_steps_height_enhancement"]
+
+        dts = np.full(self.horizon, self.dt)
+        if config.mpc_params['use_nonuniform_discretization']:
+            dts[: config.mpc_params['horizon_fine_grained']] = config.mpc_params['dt_fine_grained']
+        times = np.concatenate(([0.0], np.cumsum(dts)))
+
+        feet_reference = {}
+        for leg_id, leg in enumerate(LEGS_ORDER):
+            # The last node has the same contact status of the one before
+            contact = np.append(contact_sequence[leg_id][: self.horizon], contact_sequence[leg_id][self.horizon - 1])
+            foot = np.ravel(state["foot_" + leg])
+            foothold = reference["ref_foot_" + leg][0]
+
+            positions = np.tile(foot, (self.horizon + 1, 1))
+            velocities = np.zeros((self.horizon + 1, 3))
+            stance_position = foot
+            in_current_swing = contact[0] == 0
+            for n in range(self.horizon + 1):
+                if contact[n] == 1:
+                    in_current_swing = False
+                    positions[n] = stance_position
+                    continue
+
+                if in_current_swing:
+                    # Swing in execution, with the reflexes
+                    swing_time = swing["swing_time"][leg_id] + times[n]
+                    lift_off = swing["lift_off"][leg_id]
+                    reflex = (swing["hitmoments"][leg_id], swing["hitpoints"][leg_id])
+                else:
+                    phase = (swing["phase_signal"][leg_id] + times[n] * step_freq) % 1.0
+                    swing_time = max(phase - duty_factor, 0.0) / step_freq
+                    lift_off = stance_position
+                    reflex = (-1, None)
+
+                if contact[n - 1] == 1 or n == 0:
+                    # New swing, take its final point (with a reflex, it is not the reference foothold)
+                    touch_down, _, _ = self.swing_generator.compute_trajectory_references(
+                        swing_period, lift_off, foothold, *reflex
+                    )
+                    swing_lift_off = lift_off
+                    stance_position = np.ravel(touch_down)
+                position, _, _ = self.swing_generator.compute_trajectory_references(
+                    min(swing_time, swing_period), swing_lift_off, foothold, *reflex
+                )
+                positions[n] = np.ravel(position)
+
+            # The joint velocities are constant along each interval, so the reference is the mean velocity in the
+            # interval. The instantaneous one at the node would disagree with the positions, and the swing would lag
+            in_swing = contact[:-1] == 0
+            velocities[:-1][in_swing] = (np.diff(positions, axis=0) / dts[:, None])[in_swing]
+
+            feet_reference["ref_foot_swing_" + leg] = positions
+            feet_reference["ref_foot_swing_vel_" + leg] = velocities
+
+        return feet_reference
 
     # Method to perform the centering of the states and the reference around (0, 0, 0)
     def perform_scaling(self, state, reference, constraint=None):
@@ -1172,13 +1223,21 @@ class Acados_NMPC_KinoDynamic:
         RL_contact_sequence = contact_sequence[2]
         RR_contact_sequence = contact_sequence[3]
 
+        # Compute the trajectory of the feet along the horizon
+        reference = reference | self.compute_feet_trajectory_reference(state, reference, contact_sequence)
+
+        # Position of the base wrt the com, in base frame, for the kinematics of the model
+        roll, pitch, yaw = state["orientation"]
+        b_R_w = np.array(cs.DM(self.centroidal_model.compute_b_R_w(roll, pitch, yaw)))
+        base_offset = b_R_w @ (state["base_position"] - state["position"])
+
         # Perform the scaling of the states and the reference
         state, reference, constraint = self.perform_scaling(state, reference, constraint)
 
         # Fill reference (self.states_dim+self.inputs_dim)
         # idx_ref_foot_to_assign = np.array([0, 0, 0, 0])
         for j in range(self.horizon):
-            yref = np.zeros(shape=(self.states_dim + self.inputs_dim + 12,))
+            yref = np.zeros(shape=(self.ny,))
             yref[0:3] = reference["ref_position"]
             yref[3:6] = reference["ref_linear_velocity"]
             yref[6:9] = reference["ref_orientation"]
@@ -1203,19 +1262,26 @@ class Acados_NMPC_KinoDynamic:
             reference_force_fr_z = reference_force_stance_legs * FR_contact_sequence[j]
             reference_force_rl_z = reference_force_stance_legs * RL_contact_sequence[j]
             reference_force_rr_z = reference_force_stance_legs * RR_contact_sequence[j]
-            yref[38] = reference_force_fl_z
-            yref[41] = reference_force_fr_z
-            yref[44] = reference_force_rl_z
-            yref[47] = reference_force_rr_z
+            yref[24:36] = self.centroidal_model.nominal_joints_position
+            yref[50] = reference_force_fl_z
+            yref[53] = reference_force_fr_z
+            yref[56] = reference_force_rl_z
+            yref[59] = reference_force_rr_z
 
-            yref[48:] = reference["ref_joints"]
+            yref[60:63] = reference["ref_foot_swing_vel_FL"][j]
+            yref[63:66] = reference["ref_foot_swing_vel_FR"][j]
+            yref[66:69] = reference["ref_foot_swing_vel_RL"][j]
+            yref[69:72] = reference["ref_foot_swing_vel_RR"][j]
+
+            if self.initialize_guess:
+                self.acados_ocp_solver.set(j, "u", yref[36:60])
 
             # Setting the reference to acados
             if self.use_DDP:
                 if j == 0:
-                    num_l2_penalties = self.ocp.model.cost_y_expr_0.shape[0] - (self.states_dim + self.inputs_dim)
+                    num_l2_penalties = self.ocp.model.cost_y_expr_0.shape[0] - self.ny
                 else:
-                    num_l2_penalties = self.ocp.model.cost_y_expr.shape[0] - (self.states_dim + self.inputs_dim)
+                    num_l2_penalties = self.ocp.model.cost_y_expr.shape[0] - self.ny
 
                 yref_tot = np.concatenate((yref, np.zeros(num_l2_penalties)))
                 self.acados_ocp_solver.set(j, "yref", yref_tot)
@@ -1223,16 +1289,16 @@ class Acados_NMPC_KinoDynamic:
                 self.acados_ocp_solver.set(j, "yref", yref)
 
         # Fill last step horizon reference (self.states_dim - no control action!!)
-        yref_N = np.zeros(shape=(self.states_dim + 12,))
+        yref_N = np.zeros(shape=(self.ny_e,))
         yref_N[0:3] = reference['ref_position']
         yref_N[3:6] = reference['ref_linear_velocity']
         yref_N[6:9] = reference['ref_orientation']
         yref_N[9:12] = reference['ref_angular_velocity']
-        yref_N[12:15] = reference['ref_foot_FL'][-1]
-        yref_N[15:18] = reference['ref_foot_FR'][-1]
-        yref_N[18:21] = reference['ref_foot_RL'][-1]
-        yref_N[21:24] = reference['ref_foot_RR'][-1]
-        yref_N[self.states_dim :] = reference["ref_joints"]
+        yref_N[12:15] = reference['ref_foot_swing_FL'][self.horizon]
+        yref_N[15:18] = reference['ref_foot_swing_FR'][self.horizon]
+        yref_N[18:21] = reference['ref_foot_swing_RL'][self.horizon]
+        yref_N[21:24] = reference['ref_foot_swing_RR'][self.horizon]
+        yref_N[24:36] = self.centroidal_model.nominal_joints_position
         # Setting the reference to acados
         self.acados_ocp_solver.set(self.horizon, "yref", yref_N)
 
@@ -1246,6 +1312,16 @@ class Acados_NMPC_KinoDynamic:
         stance_proximity_FR = np.zeros((self.horizon,))
         stance_proximity_RL = np.zeros((self.horizon,))
         stance_proximity_RR = np.zeros((self.horizon,))
+
+        # Inertia of each stage. If it is not fixed, it is evaluated on the joints predicted by the previous solution
+        stages_inertia = np.tile(np.reshape(inertia, 9), (self.horizon, 1))
+        if (
+            kinodynamic_model.use_centroidal_model
+            and not kinodynamic_model.use_fixed_inertia
+            and not self.initialize_guess
+        ):
+            joints_predicted = np.array([self.acados_ocp_solver.get(j, "x")[12:24] for j in range(1, self.horizon)])
+            stages_inertia[1:] = self.stages_inertia_fun(joints_predicted.T).full().T
 
         # Set the parameters to  acados
         for j in range(self.horizon):
@@ -1282,16 +1358,11 @@ class Acados_NMPC_KinoDynamic:
                     external_wrenches_estimated_param[3],
                     external_wrenches_estimated_param[4],
                     external_wrenches_estimated_param[5],
-                    inertia[0],
-                    inertia[1],
-                    inertia[2],
-                    inertia[3],
-                    inertia[4],
-                    inertia[5],
-                    inertia[6],
-                    inertia[7],
-                    inertia[8],
+                    *stages_inertia[j],
                     mass,
+                    base_offset[0],
+                    base_offset[1],
+                    base_offset[2],
                 ]
             )
             self.acados_ocp_solver.set(j, "p", copy.deepcopy(param))
@@ -1312,6 +1383,21 @@ class Acados_NMPC_KinoDynamic:
         if RR_contact_sequence[0] == 0:
             state["foot_RR"] = reference["ref_foot_RR"][0]
 
+        if not kinodynamic_model.use_centroidal_model:
+            # The full centroidal model has in the state the velocity of the com and the angular momentum
+            # (normalized with the inertia), here we have the velocities of the base
+            joints = np.concatenate([state["joint_" + leg] for leg in LEGS_ORDER])
+            joints_vel = np.concatenate([state["joint_vel_" + leg] for leg in LEGS_ORDER])
+            com, com_jacobian, inertia_q, momentum_matrix = [
+                np.array(output) for output in self.centroidal_model.composite_inertia_fun(joints)
+            ]
+            w = np.array(state["angular_velocity"])
+            state["linear_velocity"] = state["linear_velocity"] + b_R_w.T @ (
+                np.cross(w, com[:, 0]) + com_jacobian @ joints_vel
+            )
+            momentum = inertia_q @ w + momentum_matrix @ joints_vel
+            state["angular_velocity"] = np.linalg.solve(np.reshape(inertia, (3, 3)), momentum)
+
         # Set initial state constraint acados, converting first the dictionary to np array
         state_acados = np.concatenate(
             (
@@ -1328,6 +1414,11 @@ class Acados_NMPC_KinoDynamic:
         self.acados_ocp_solver.set(0, "lbx", state_acados)
         self.acados_ocp_solver.set(0, "ubx", state_acados)
 
+        if self.initialize_guess:
+            for j in range(self.horizon + 1):
+                self.acados_ocp_solver.set(j, "x", state_acados)
+            self.initialize_guess = False
+
         # Set stage constraint
         h_R_w = np.array([np.cos(yaw), np.sin(yaw), -np.sin(yaw), np.cos(yaw)])
         self.set_stage_constraint(constraint, state, reference, contact_sequence, h_R_w)
@@ -1337,24 +1428,24 @@ class Acados_NMPC_KinoDynamic:
             # feedback phase
             self.acados_ocp_solver.options_set("rti_phase", 2)
             status = self.acados_ocp_solver.solve()
-            print("feedback phase time: ", self.acados_ocp_solver.get_stats("time_tot"))
+            if self.verbose:
+                print("feedback phase time: ", self.acados_ocp_solver.get_stats("time_tot"))
 
         else:
             status = self.acados_ocp_solver.solve()
-            print("ocp time: ", self.acados_ocp_solver.get_stats("time_tot"))
+            if self.verbose:
+                print("ocp time: ", self.acados_ocp_solver.get_stats("time_tot"))
 
         # Take the solution
         control = self.acados_ocp_solver.get(0, "u")
         optimal_joint_velocities = control[0:12]
 
+        dt = self.dt
         if config.mpc_params['use_nonuniform_discretization']:
-            optimal_joint_acceleration = (
-                optimal_joint_velocities - self.acados_ocp_solver.get(1, "u")[0:12]
-            ) / config.mpc_params['dt_fine_grained']
-        else:
-            optimal_joint_acceleration = (
-                optimal_joint_velocities - self.acados_ocp_solver.get(1, "u")[0:12]
-            ) / config.mpc_params['dt']
+            dt = config.mpc_params['dt_fine_grained']
+        optimal_joint_acceleration = (self.acados_ocp_solver.get(1, "u")[0:12] - optimal_joint_velocities) / dt
+        # u is constant along the interval, so it is the velocity at its middle. Bring it back to the current time
+        optimal_joint_velocities = optimal_joint_velocities - 0.5 * dt * optimal_joint_acceleration
 
         optimal_GRF = control[12:]
 
@@ -1380,57 +1471,11 @@ class Acados_NMPC_KinoDynamic:
         # that are not flagged as True from before, and saturate them!!
         # P.S. The saturation is in the horizontal frame
         for j in range(1, self.horizon):
-            if FL_contact_sequence[j] != FL_contact_sequence[j - 1] and not optimal_footholds_assigned[0]:
-                base_predicted = self.acados_ocp_solver.get(j, "x")[0:3]
-                roll_predicted, pitch_predicted, yaw_predicted = self.acados_ocp_solver.get(j, "x")[6:9]
-                b_R_w_predicted = self.centroidal_model.compute_b_R_w(roll_predicted, pitch_predicted, yaw_predicted)
-                H = cs.SX.eye(4)
-                H[0:3, 0:3] = b_R_w_predicted.T
-                H[0:3, 3] = base_predicted
-
-                # predicted_joint_position = self.acados_ocp_solver.get(j, "x")[12:24]
-                # optimal_foothold[0] = np.array(self.centroidal_model.forward_kinematics_FL_fun(H, predicted_joint_position)[0:3, 3])
-                optimal_foothold[0] = state["foot_FL"]
-                optimal_footholds_assigned[0] = True
-
-            if FR_contact_sequence[j] != FR_contact_sequence[j - 1] and not optimal_footholds_assigned[1]:
-                base_predicted = self.acados_ocp_solver.get(j, "x")[0:3]
-                roll_predicted, pitch_predicted, yaw_predicted = self.acados_ocp_solver.get(j, "x")[6:9]
-                b_R_w_predicted = self.centroidal_model.compute_b_R_w(roll_predicted, pitch_predicted, yaw_predicted)
-                H = cs.SX.eye(4)
-                H[0:3, 0:3] = b_R_w_predicted.T
-                H[0:3, 3] = base_predicted
-
-                # predicted_joint_position = self.acados_ocp_solver.get(j, "x")[12:24]
-                # optimal_foothold[1] = np.array(self.centroidal_model.forward_kinematics_FR_fun(H, predicted_joint_position)[0:3, 3])
-                optimal_foothold[1] = state["foot_FR"]
-                optimal_footholds_assigned[1] = True
-
-            if RL_contact_sequence[j] != RL_contact_sequence[j - 1] and not optimal_footholds_assigned[2]:
-                base_predicted = self.acados_ocp_solver.get(j, "x")[0:3]
-                roll_predicted, pitch_predicted, yaw_predicted = self.acados_ocp_solver.get(j, "x")[6:9]
-                b_R_w_predicted = self.centroidal_model.compute_b_R_w(roll_predicted, pitch_predicted, yaw_predicted)
-                H = cs.SX.eye(4)
-                H[0:3, 0:3] = b_R_w_predicted.T
-                H[0:3, 3] = base_predicted
-
-                # predicted_joint_position = self.acados_ocp_solver.get(j, "x")[12:24]
-                # optimal_foothold[2] = np.array(self.centroidal_model.forward_kinematics_RL_fun(H, predicted_joint_position)[0:3, 3])
-                optimal_foothold[2] = state["foot_RL"]
-                optimal_footholds_assigned[2] = True
-
-            if RR_contact_sequence[j] != RR_contact_sequence[j - 1] and not optimal_footholds_assigned[3]:
-                base_predicted = self.acados_ocp_solver.get(j, "x")[0:3]
-                roll_predicted, pitch_predicted, yaw_predicted = self.acados_ocp_solver.get(j, "x")[6:9]
-                b_R_w_predicted = self.centroidal_model.compute_b_R_w(roll_predicted, pitch_predicted, yaw_predicted)
-                H = cs.SX.eye(4)
-                H[0:3, 0:3] = b_R_w_predicted.T
-                H[0:3, 3] = base_predicted
-
-                # predicted_joint_position = self.acados_ocp_solver.get(j, "x")[12:24]
-                # optimal_foothold[3] = np.array(self.centroidal_model.forward_kinematics_RR_fun(H, predicted_joint_position)[0:3, 3])
-                optimal_foothold[3] = state["foot_RR"]
-                optimal_footholds_assigned[3] = True
+            for leg_id in range(4):
+                if contact_sequence[leg_id][j] != contact_sequence[leg_id][j - 1] and not optimal_footholds_assigned[leg_id]:
+                    feet_predicted = self.feet_positions_fun(self.acados_ocp_solver.get(j, "x"), base_offset)
+                    optimal_foothold[leg_id] = np.array(feet_predicted)[leg_id]
+                    optimal_footholds_assigned[leg_id] = True
 
         # If in the prediction horizon, the foot is never in stance, we replicate the reference
         # to not confuse the swing controller
@@ -1446,12 +1491,14 @@ class Acados_NMPC_KinoDynamic:
         optimal_next_state_index = 1
         optimal_next_state = self.acados_ocp_solver.get(optimal_next_state_index, "x")[0:24]
         self.optimal_next_state = optimal_next_state
-        self.acados_ocp_solver.print_statistics()
+        if self.verbose:
+            self.acados_ocp_solver.print_statistics()
 
         # Check if QPs converged, if not just use the reference footholds
         # and a GRF over Z distribuited between the leg in stance
         if status == 1 or status == 4:
-            print("status", status)
+            if self.verbose:
+                print("status", status)
             if FL_contact_sequence[0] == 0:
                 optimal_foothold[0] = reference["ref_foot_FL"][0]
             if FR_contact_sequence[0] == 0:
@@ -1481,6 +1528,17 @@ class Acados_NMPC_KinoDynamic:
 
             optimal_GRF = self.previous_optimal_GRF
             self.acados_ocp_solver.reset()
+            self.initialize_guess = True
+
+            # Hold the last good joints reference, or the measured one if there is none
+            if self.previous_optimal_joints is None:
+                optimal_next_state[12:24] = state_acados[12:24, 0]
+                optimal_joint_velocities = np.zeros((12,))
+            else:
+                optimal_next_state[12:24], optimal_joint_velocities = self.previous_optimal_joints
+            optimal_joint_acceleration = np.zeros((12,))
+        else:
+            self.previous_optimal_joints = (optimal_next_state[12:24].copy(), optimal_joint_velocities.copy())
 
         # Save the previous optimal GRF, the previous status and the previous contact sequence
         self.previous_optimal_GRF = optimal_GRF

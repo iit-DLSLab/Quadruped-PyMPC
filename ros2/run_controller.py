@@ -459,9 +459,10 @@ class Quadruped_PyMPC_Node(Node):
             # pack payload
             arr[IDX_GRF]  = legsattr_to12(nmpc_GRFs)
             arr[IDX_FH]   = legsattr_to12(nmpc_footholds)
-            arr[IDX_JP]   = (nmpc_joints_pos if nmpc_predicted_state is not None else np.zeros(12).reshape(-1)[:12])
-            arr[IDX_JV]   = (nmpc_joints_pos if nmpc_predicted_state is not None else np.zeros(12).reshape(-1)[:12])
-            arr[IDX_JA]   = (nmpc_joints_pos if nmpc_predicted_state is not None else np.zeros(12).reshape(-1)[:12])
+            # The joints are available only with the 'kinodynamic' mpc
+            arr[IDX_JP]   = legsattr_to12(nmpc_joints_pos) if nmpc_joints_pos is not None else 0.0
+            arr[IDX_JV]   = legsattr_to12(nmpc_joints_vel) if nmpc_joints_vel is not None else 0.0
+            arr[IDX_JA]   = legsattr_to12(nmpc_joints_acc) if nmpc_joints_acc is not None else 0.0
             arr[IDX_PRED] = np.asarray(nmpc_predicted_state).reshape(-1)[:12]
             arr[IDX_BSF]  = float(best_sample_freq)
             arr[IDX_LAST] = float(last_mpc_loop_time)
@@ -645,7 +646,8 @@ class Quadruped_PyMPC_Node(Node):
                                                 legs_order,
                                                 simulation_dt,
                                                 ref_base_lin_vel,
-                                                ref_base_ang_vel)
+                                                ref_base_ang_vel,
+                                                joints_vel=LegsAttr(**{leg: qvel[legs_qvel_idx[leg]] for leg in legs_order}))
 
 
         

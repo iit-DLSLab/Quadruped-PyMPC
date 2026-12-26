@@ -130,6 +130,7 @@ class QuadrupedPyMPC_Wrapper:
                 ref_base_lin_vel,
                 ref_base_ang_vel,
                 mujoco_contact,
+                joints_vel=LegsAttr(**{leg: qvel[legs_qvel_idx[leg]] for leg in legs_order}),
             )
         )
 

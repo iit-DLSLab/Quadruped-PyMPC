@@ -3,146 +3,60 @@
 
 # Authors: Giulio Turrisi -
 
-import os
+import pathlib
 
 import casadi as cs
+import gym_quadruped
+import mujoco
 import numpy as np
 from acados_template import AcadosModel
-
-import gym_quadruped
-import os
-
-dir_path = os.path.dirname(os.path.realpath(__file__))
-gym_quadruped_path = os.path.dirname(gym_quadruped.__file__)
-
-from liecasadi import SO3
+from adam import Representations
+from adam.casadi import KinDynComputations
 
 import quadruped_pympc.config as config
 
-use_adam = True
+# Dynamics of the base:
+# - use_centroidal_model = True: single rigid body, the inertia is a parameter. With use_fixed_inertia = True it is
+#   the same along the horizon, with False each stage has the one of the joints predicted by the previous solution.
+#   Inside the symbolic dynamics it would give the same performance, but with a solve ~2.5 times slower
+# - use_centroidal_model = False: full centroidal dynamics, with the momentum of the moving legs (use_fixed_inertia
+#   is ignored). Experimental: ~3 times slower, and in simulation less robust than the single rigid body
 use_fixed_inertia = True
 use_centroidal_model = True
 
-if use_adam:
-    # ADAM import
-    from adam import Representations
-    from adam.casadi import KinDynComputations
-else:
-    # PINOCCHIO import
-    import pinocchio as pin
-    from pinocchio import casadi as cpin
+LEGS_ORDER = ("FL", "FR", "RL", "RR")
 
 
 # Class that defines the prediction model of the NMPC
 class KinoDynamic_Model:
     def __init__(self) -> None:
-        if config.robot == 'go2':
-            urdf_filename = gym_quadruped_path + '/robot_model/go2/go2.urdf'
-            xml_filename = gym_quadruped_path + '/robot_model/go2/go2.xml'
-        if config.robot == 'go1':
-            urdf_filename = gym_quadruped_path + '/robot_model/go1/go1.urdf'
-            xml_filename = gym_quadruped_path + '/robot_model/go1/go1.xml'
-        elif config.robot == 'aliengo':
-            urdf_filename = gym_quadruped_path + '/robot_model/aliengo/aliengo.urdf'
-            xml_filename = gym_quadruped_path + '/robot_model/aliengo/aliengo.xml'
-        elif config.robot == 'b2':
-            urdf_filename = gym_quadruped_path + '/robot_model/b2/b2.urdf'
-            xml_filename = gym_quadruped_path + '/robot_model/b2/b2.xml'
-        elif config.robot == 'hyqreal':
-            urdf_filename = gym_quadruped_path + '/robot_model/hyqreal/hyqreal.urdf'
-            xml_filename = gym_quadruped_path + '/robot_model/hyqreal/hyqreal.xml'
-        elif config.robot == 'mini_cheetah':
-            urdf_filename = gym_quadruped_path + '/robot_model/mini_cheetah/mini_cheetah.urdf'
-            xml_filename = gym_quadruped_path + '/robot_model/mini_cheetah/mini_cheetah.xml'
+        # The kinematics comes from the same MJCF used by the simulator, hence it is available for all the robots
+        mjcf_path = pathlib.Path(gym_quadruped.__file__).parent / "robot_model" / config.robot_cfg.mjcf_filename
+        mj_model = mujoco.MjModel.from_xml_path(str(mjcf_path))
+        joint_list = [joint for leg in LEGS_ORDER for joint in config.robot_leg_joints[leg]]
 
+        # Joints of the home configuration, used by the mpc as (small) regularization
+        home_qpos = mj_model.key_qpos[0]
+        self.nominal_joints_position = np.array([home_qpos[mj_model.joint(joint).qposadr[0]] for joint in joint_list])
 
-        joint_list = [
-            'FL_hip_joint',
-            'FL_thigh_joint',
-            'FL_calf_joint',
-            'FR_hip_joint',
-            'FR_thigh_joint',
-            'FR_calf_joint',
-            'RL_hip_joint',
-            'RL_thigh_joint',
-            'RL_calf_joint',
-            'RR_hip_joint',
-            'RR_thigh_joint',
-            'RR_calf_joint',
-        ]
+        # Joints angles at which the MJCF is defined. MuJoCo rotates the joints by (qpos - qpos0), ADAM by qpos
+        qpos0 = mj_model.qpos0.copy()
+        if config.qpos0_js is not None:
+            qpos0[7:] = config.qpos0_js
+        self.joints_zero = np.array([qpos0[mj_model.joint(joint).qposadr[0]] for joint in joint_list])
 
-        self.kindyn = KinDynComputations(urdfstring=urdf_filename, joints_name_list=joint_list)
+        self.kindyn = KinDynComputations.from_mujoco_model(mj_model, joints_name_list=joint_list)
         self.kindyn.set_frame_velocity_representation(representation=Representations.MIXED_REPRESENTATION)
-        self.mass_mass_fun = self.kindyn.mass_matrix_fun()
-        self.com_position_fun = self.kindyn.CoM_position_fun()
-        self.bias_force_fun = self.kindyn.bias_force_fun()
-        self.gravity_fun = self.kindyn.gravity_term_fun()
-        self.coriolis_fun = self.kindyn.coriolis_term_fun()
+        # Foot = body of the foot geom, plus the constant offset of the geom in that body
+        self.forward_kinematics_fun = {}
+        self.foot_offset = {}
+        for leg in LEGS_ORDER:
+            geom_id = mj_model.geom(config.robot_feet_geom_names[leg]).id
+            body_name = mj_model.body(mj_model.geom_bodyid[geom_id]).name
+            self.forward_kinematics_fun[leg] = self.kindyn.forward_kinematics_fun(body_name)
+            self.foot_offset[leg] = mj_model.geom_pos[geom_id].copy()
 
-        if use_adam:
-            self.forward_kinematics_FL_fun = self.kindyn.forward_kinematics_fun("FL_foot")
-            self.forward_kinematics_FR_fun = self.kindyn.forward_kinematics_fun("FR_foot")
-            self.forward_kinematics_RL_fun = self.kindyn.forward_kinematics_fun("RL_foot")
-            self.forward_kinematics_RR_fun = self.kindyn.forward_kinematics_fun("RR_foot")
-
-            self.jacobian_FL_fun = self.kindyn.jacobian_fun("FL_foot")
-            self.jacobian_FR_fun = self.kindyn.jacobian_fun("FR_foot")
-            self.jacobian_RL_fun = self.kindyn.jacobian_fun("RL_foot")
-            self.jacobian_RR_fun = self.kindyn.jacobian_fun("RR_foot")
-
-        else:
-            model_pin = pin.buildModelFromUrdf(urdf_filename)
-            data_pin = model_pin.createData()
-            # generate the casadi graph
-            cmodel_pin = cpin.Model(model_pin)
-            cdata_pin = cmodel_pin.createData()
-            cq_pin = cs.SX.sym("q", model_pin.nq, 1)
-
-            # precompute the forward kinematics graph
-            cpin.framesForwardKinematics(cmodel_pin, cdata_pin, cq_pin)
-
-            # takes the ID of the feet, and generate a casadi function for a generic forward kinematics
-            FL_foot_id = model_pin.getFrameId("FL_foot_fixed")
-            # self.FL_foot_id = self.model.getJointId("FL_foot_fixed")
-            self.forward_kinematics_FL_fun = cs.Function(
-                "FL_foot_pos", [cq_pin], [cdata_pin.oMf[FL_foot_id].translation]
-            )
-
-            FR_foot_id = model_pin.getFrameId("FR_foot_fixed")
-            # self.FR_foot_id = self.model.getJointId("FR_foot_fixed")
-            self.forward_kinematics_FR_fun = cs.Function(
-                "FR_foot_pos", [cq_pin], [cdata_pin.oMf[FR_foot_id].translation]
-            )
-
-            RL_foot_id = model_pin.getFrameId("RL_foot_fixed")
-            # self.RL_foot_id = self.model.getJointId("RL_foot_fixed")
-            self.forward_kinematics_RR_fun = cs.Function(
-                "RL_foot_pos", [cq_pin], [cdata_pin.oMf[RL_foot_id].translation]
-            )
-
-            RR_foot_id = model_pin.getFrameId("RR_foot_fixed")
-            # self.RR_foot_id = self.model.getJointId("RR_foot_fixed")
-            self.forwabase_transformrd_kinematics_RL_fun = cs.Function(
-                "RR_foot_pos", [cq_pin], [cdata_pin.oMf[RR_foot_id].translation]
-            )
-
-            J_FL = pin.getFrameJacobian(
-                model_pin, data_pin, FL_foot_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-            )  # in joint frame
-            J_FR = pin.getFrameJacobian(
-                model_pin, data_pin, FR_foot_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-            )  # in joint frame
-            J_RL = pin.getFrameJacobian(
-                model_pin, data_pin, RL_foot_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-            )  # in joint frame
-            J_RR = pin.getFrameJacobian(
-                model_pin, data_pin, RR_foot_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
-            )  # in joint frame
-
-            self.jacobian_FL_fun = cs.Function("jacobian_FL", [cq_pin], [J_FL])
-            self.jacobian_FR_fun = cs.Function("jacobian_FR", [cq_pin], [J_FR])
-            self.jacobian_RL_fun = cs.Function("jacobian_RL", [cq_pin], [J_RL])
-            self.jacobian_RR_fun = cs.Function("jacobian_RR", [cq_pin], [J_RR])
+        self.composite_inertia_fun = self.create_composite_inertia_function(mj_model)
 
         # Define state and its casadi variables
         com_position_x = cs.SX.sym("com_position_x")
@@ -238,7 +152,84 @@ class KinoDynamic_Model:
 
         self.inertia = cs.SX.sym("inertia", 9, 1)
         self.mass = cs.SX.sym("mass", 1, 1)
+        # Position of the base wrt the com, in base frame. The state has the com, the kinematics starts from the base
+        self.base_offset = cs.SX.sym("base_offset", 3, 1)
         self.gravity_constant = config.gravity_constant
+
+    def create_composite_inertia_function(self, mj_model) -> cs.Function:
+        """
+        Inertial properties of the whole robot as a function of the joints only, in base frame.
+
+        The mass matrix of ADAM has the same information, but it is a (18, 18) matrix that depends also on the pose
+        of the base: its derivatives are ~7 times more expensive for the solver. Here, each leg is a separate sum
+        over its few bodies, that depends only on the 3 joints of the leg.
+
+        Returns:
+            Function of the (12,) joints positions, with outputs
+                com: (3,) position of the com wrt the base
+                com_jacobian: (3, 12) d(com)/d(joints)
+                inertia: (3, 3) composite inertia about the com
+                momentum_matrix: (3, 12) angular momentum about the com due to the joints velocities
+        """
+        joints = cs.SX.sym("joints", 12, 1)
+        q = joints - self.joints_zero
+        total_mass = mj_model.body_mass.sum()
+
+        first_moment = cs.SX.zeros(3, 1)  # sum of mass * com
+        first_moment_jacobian = cs.SX.zeros(3, 12)
+        inertia = cs.SX.zeros(3, 3)  # about the base origin
+        momentum_matrix = cs.SX.zeros(3, 12)  # about the base origin
+
+        def add_body(body_id, H, motion_axes):
+            nonlocal first_moment, first_moment_jacobian, inertia, momentum_matrix
+            mass = mj_model.body_mass[body_id]
+            if mass == 0:
+                return
+            R_inertial = np.zeros(9)
+            mujoco.mju_quat2Mat(R_inertial, mj_model.body_iquat[body_id])
+            R_inertial = R_inertial.reshape(3, 3)
+            inertia_body = R_inertial @ np.diag(mj_model.body_inertia[body_id]) @ R_inertial.T
+
+            com = H[0:3, 3] + H[0:3, 0:3] @ mj_model.body_ipos[body_id]
+            inertia_com = H[0:3, 0:3] @ inertia_body @ H[0:3, 0:3].T
+            first_moment += mass * com
+            inertia += inertia_com + mass * (cs.dot(com, com) * cs.SX.eye(3) - com @ com.T)
+            for joint_id, axis in motion_axes:
+                com_velocity = cs.jacobian(com, joints[joint_id])
+                first_moment_jacobian[:, joint_id] += mass * com_velocity
+                momentum_matrix[:, joint_id] += inertia_com @ axis + mass * cs.cross(com, com_velocity)
+
+        # Every body belongs to the base, or to the leg of the closest joint above it in the kinematic tree
+        joint_index = {
+            mj_model.joint(joint).id: 3 * leg_id + i
+            for leg_id, leg in enumerate(LEGS_ORDER)
+            for i, joint in enumerate(config.robot_leg_joints[leg])
+        }
+        base_id = mj_model.jnt_bodyid[0]
+        for body_id in range(1, mj_model.nbody):
+            H = cs.SX.eye(4)
+            motion_axes = []
+            if body_id != base_id:
+                H = self.kindyn.forward_kinematics_fun(mj_model.body(body_id).name)(cs.SX.eye(4), q)
+                parent = body_id
+                while parent != base_id:
+                    joint = mj_model.body_jntadr[parent]
+                    if joint in joint_index:
+                        H_joint = self.kindyn.forward_kinematics_fun(mj_model.body(parent).name)(cs.SX.eye(4), q)
+                        motion_axes.append((joint_index[joint], H_joint[0:3, 0:3] @ mj_model.jnt_axis[joint]))
+                    parent = mj_model.body_parentid[parent]
+            add_body(body_id, H, motion_axes)
+
+        # Move everything from the base origin to the com
+        com = first_moment / total_mass
+        com_jacobian = first_moment_jacobian / total_mass
+        inertia -= total_mass * (cs.dot(com, com) * cs.SX.eye(3) - com @ com.T)
+        momentum_matrix -= total_mass * cs.skew(com) @ com_jacobian
+
+        outputs = cs.cse([com, com_jacobian, inertia, momentum_matrix])
+        return cs.Function(
+            "composite_inertia", [joints], outputs, ["joints"], ["com", "com_jacobian", "inertia", "momentum_matrix"]
+        )
 
     def compute_b_R_w(self, roll: float, pitch: float, yaw: float) -> np.ndarray:
         # Z Y X rotations!
@@ -278,6 +269,54 @@ class KinoDynamic_Model:
         b_R_w = Rx @ Ry @ Rz
         return b_R_w
 
+    def compute_base_motion(self, states, joint_velocities, base_offset, inertia):
+        """
+        Angular velocity of the base and motion of the base wrt the com, all in base frame.
+
+        With the single rigid body model, they are the state and a constant offset. With the full centroidal model,
+        the state [9:12] is the angular momentum about the com, h = I(q) w + A(q) dq, normalized with the constant
+        inertia of the parameters to have the units of an angular velocity. Having the momentum in the state, its
+        derivative is given only by the external forces and the joints accelerations are not needed.
+
+        Returns:
+            angular velocity (3,), position (3,) and velocity (3,) of the base wrt the com
+        """
+        if use_centroidal_model:
+            return states[9:12], base_offset, cs.SX.zeros(3, 1)
+
+        com, com_jacobian, inertia_q, momentum_matrix = self.composite_inertia_fun(states[12:24])
+        w = cs.inv(inertia_q) @ (inertia @ states[9:12] - momentum_matrix @ joint_velocities)
+        return w, -com, -com_jacobian @ joint_velocities
+
+    def compute_feet_kinematics(self, states, joint_velocities, base_offset, inertia):
+        """
+        Feet positions and velocities in world frame. The velocities are the time derivative of the positions
+        along the prediction model.
+
+        Args:
+            states: (24,) state of the model
+            joint_velocities: (12,) joint velocities
+            base_offset: (3,) position of the base wrt the com, in base frame
+            inertia: (3, 3) inertia of the parameters
+
+        Returns:
+            Two lists with the (3,) positions and velocities of FL, FR, RL, RR
+        """
+        w, base_offset, base_offset_velocity = self.compute_base_motion(states, joint_velocities, base_offset, inertia)
+        w_R_b = self.compute_b_R_w(states[6], states[7], states[8]).T
+        feet_positions, feet_velocities = [], []
+        for leg_id, leg in enumerate(LEGS_ORDER):
+            H_b = self.forward_kinematics_fun[leg](cs.SX.eye(4), states[12:24] - self.joints_zero)
+            foot_b = cs.simplify(H_b[0:3, 3] + H_b[0:3, 0:3] @ self.foot_offset[leg])
+            joints_leg = slice(12 + 3 * leg_id, 15 + 3 * leg_id)
+            J_b = cs.jacobian(foot_b, states[joints_leg])
+
+            foot_com_b = base_offset + foot_b
+            foot_vel_b = cs.cross(w, foot_com_b) + base_offset_velocity + J_b @ joint_velocities[3 * leg_id : 3 * leg_id + 3]
+            feet_positions.append(states[0:3] + w_R_b @ foot_com_b)
+            feet_velocities.append(states[3:6] + w_R_b @ foot_vel_b)
+        return feet_positions, feet_velocities
+
     def forward_dynamics(self, states: np.ndarray, inputs: np.ndarray, param: np.ndarray) -> cs.SX:
         """
         This method computes the symbolic forward dynamics of the robot. It is used inside
@@ -285,12 +324,12 @@ class KinoDynamic_Model:
         self.states_dot.
 
         Args:
-            states: A numpy array of shape (29,) representing the current state of the robot.
-            inputs: A numpy array of shape (29,) representing the inputs to the robot.
-            param: A numpy array of shape (4,) representing the parameters (contact status) of the robot.
+            states: A numpy array of shape (24,) representing the current state of the robot.
+            inputs: A numpy array of shape (24,) representing the inputs to the robot.
+            param: A numpy array of shape (32,) representing the parameters (contact status, inertia, ...) of the robot.
 
         Returns:
-            A CasADi SX object of shape (29,) representing the predicted state of the robot.
+            A CasADi SX object of shape (24,) representing the predicted state of the robot.
         """
 
         # Saving for clarity a bunch of variables
@@ -304,11 +343,6 @@ class KinoDynamic_Model:
         foot_force_rr = inputs[21:24]
 
         com_position = states[0:3]
-        joint_position_fl = states[12:15]
-        joint_position_fr = states[15:18]
-        joint_position_rl = states[18:21]
-        joint_position_rr = states[21:24]
-
         stanceFL = param[0]
         stanceFR = param[1]
         stanceRL = param[2]
@@ -321,7 +355,11 @@ class KinoDynamic_Model:
         linear_com_vel = states[3:6]
 
         # Start to write the component of euler_rates_base and angular_acc_base STATES
-        w = states[9:12]
+        joints_velocities = inputs[0:12]
+        mass = param[28]
+        base_offset = param[29:32]
+        inertia = param[19:28].reshape((3, 3))
+        w, _, _ = self.compute_base_motion(states, joints_velocities, base_offset, inertia)
         roll = states[6]
         pitch = states[7]
         yaw = states[8]
@@ -336,27 +374,12 @@ class KinoDynamic_Model:
         # FINAL euler_rates_base STATE (3)
         euler_rates_base = cs.inv(conj_euler_rates) @ w
 
-        # Compute the homogeneous transformation matrix
-        # b_R_w = self.compute_b_R_w(roll, pitch, yaw)
-        w_R_b = SO3.from_euler(np.array([roll, pitch, yaw])).as_matrix()
-        b_R_w = w_R_b.T
-        H = cs.SX.eye(4)
-        H[0:3, 0:3] = b_R_w.T
-        H[0:3, 3] = com_position
+        b_R_w = self.compute_b_R_w(roll, pitch, yaw)
 
-        # Compute com pos, feet pos and inertia via ADAM
-        joint_position = cs.vertcat(joint_position_fl, joint_position_fr, joint_position_rl, joint_position_rr)
-        joints_velocities = cs.vertcat(joint_velocity_fl, joint_velocity_fr, joint_velocity_rl, joint_velocity_rr)
-
-        self.foot_position_fl = self.forward_kinematics_FL_fun(H, joint_position)[0:3, 3]
-        self.foot_position_fr = self.forward_kinematics_FR_fun(H, joint_position)[0:3, 3]
-        self.foot_position_rl = self.forward_kinematics_RL_fun(H, joint_position)[0:3, 3]
-        self.foot_position_rr = self.forward_kinematics_RR_fun(H, joint_position)[0:3, 3]
-
-        inertia = param[19:28]
-        inertia = inertia.reshape((3, 3))
-        if not use_fixed_inertia:
-            inertia = self.mass_mass_fun(H, joint_position)[3:6, 3:6]
+        # Compute feet positions and velocities via ADAM
+        feet_positions, feet_velocities = self.compute_feet_kinematics(states, joints_velocities, base_offset, inertia)
+        self.foot_position_fl, self.foot_position_fr, self.foot_position_rl, self.foot_position_rr = feet_positions
+        self.foot_velocity_fl, self.foot_velocity_fr, self.foot_velocity_rl, self.foot_velocity_rr = feet_velocities
 
         # FINAL linear_com_acc STATE (2)
         temp = foot_force_fl @ stanceFL
@@ -365,7 +388,6 @@ class KinoDynamic_Model:
         temp += foot_force_rr @ stanceRR
         temp += external_wrench_linear
         gravity = np.array([0, 0, -self.gravity_constant])
-        mass = self.kindyn.get_total_mass()
         linear_com_acc = (1 / mass) @ temp + gravity
 
         # FINAL euler_rates_base STATE (3)
@@ -374,25 +396,11 @@ class KinoDynamic_Model:
         temp2 += cs.skew(self.foot_position_rl - com_position) @ foot_force_rl @ stanceRL
         temp2 += cs.skew(self.foot_position_rr - com_position) @ foot_force_rr @ stanceRR
         temp2 = temp2 + external_wrench_angular
-        angular_acc_base = cs.inv(inertia) @ (b_R_w @ temp2 - cs.skew(w) @ inertia @ w)
-
-        # breakpoint()
-
-        if not use_centroidal_model:
-            u_wrenches = self.jacobian_FL_fun(H, joint_position)[0:3, :].T @ foot_force_fl @ stanceFL
-            u_wrenches += self.jacobian_FR_fun(H, joint_position)[0:3, :].T @ foot_force_fr @ stanceFR
-            u_wrenches += self.jacobian_RL_fun(H, joint_position)[0:3, :].T @ foot_force_rl @ stanceRL
-            u_wrenches += self.jacobian_RR_fun(H, joint_position)[0:3, :].T @ foot_force_rr @ stanceRR
-            u_wrenches = u_wrenches[0:6]
-
-            joints_velocities = inputs[0:12]
-            base_velocities = cs.vertcat(linear_com_vel, w)
-            eta = self.bias_force_fun(H, joint_position, base_velocities, joints_velocities)[0:6]
-            inertia_base = self.mass_mass_fun(H, joint_position)[0:6, 0:6]
-            acc = cs.inv(inertia_base) @ (-eta + u_wrenches)
-
-            linear_com_acc = acc[0:3]
-            angular_acc_base = acc[3:6]
+        if use_centroidal_model:
+            angular_acc_base = cs.inv(inertia) @ (b_R_w @ temp2 - cs.skew(w) @ inertia @ w)
+        else:
+            # Derivative of the (normalized) angular momentum about the com, in base frame
+            angular_acc_base = cs.inv(inertia) @ (b_R_w @ temp2 - cs.skew(w) @ inertia @ states[9:12])
 
         # FINAL linear_foot_vel STATES (5,6,7,8)
         linear_joint_vel_FL = joint_velocity_fl
@@ -401,7 +409,7 @@ class KinoDynamic_Model:
         linear_joint_vel_RR = joint_velocity_rr
 
         # The order of the return should be equal to the order of the states_dot
-        return cs.vertcat(
+        states_dot = cs.vertcat(
             linear_com_vel,
             linear_com_acc,
             euler_rates_base,
@@ -411,6 +419,7 @@ class KinoDynamic_Model:
             linear_joint_vel_RL,
             linear_joint_vel_RR,
         )
+        return states_dot if use_centroidal_model else cs.cse(states_dot)
 
     def export_robot_model(self) -> AcadosModel:
         """
@@ -428,6 +437,7 @@ class KinoDynamic_Model:
             self.external_wrench,
             self.inertia,
             self.mass,
+            self.base_offset,
         )
         f_expl = self.forward_dynamics(self.states, self.inputs, self.param)
         f_impl = self.states_dot - f_expl
