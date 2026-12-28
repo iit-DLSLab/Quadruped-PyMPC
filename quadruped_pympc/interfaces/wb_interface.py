@@ -14,6 +14,7 @@ from quadruped_pympc.helpers.swing_trajectory_controller import SwingTrajectoryC
 from quadruped_pympc.helpers.terrain_estimator import TerrainEstimator
 from quadruped_pympc.helpers.reference_modulator import ReferenceModulator
 from quadruped_pympc.helpers.early_stance_detector import EarlyStanceDetector
+from quadruped_pympc.helpers.late_touchdown_controller import LateTouchdownController
 
 if cfg.locomotion_params['visual_foothold_adaptation'] != 'blind':
     from quadruped_pympc.helpers.visual_foothold_adaptation import VisualFootholdAdaptation
@@ -121,10 +122,15 @@ class WBInterface:
             )
 
         # Reference modulator (velocity modulator and integrators) --------------------------------
+        self.use_velocity_modulator = cfg.locomotion_params['use_velocity_modulator']
         self.rm = ReferenceModulator()
 
         # Early Stance detector -------------------------------------------------------------------
         self.esd = EarlyStanceDetector(feet_geom_id)
+
+        # Late touchdown controller, for the legs in stance that did not find the ground ----------
+        self.use_late_touchdown = cfg.locomotion_params['use_late_touchdown']
+        self.ltc = LateTouchdownController(position_gain_fb, velocity_gain_fb, legs_order=self.legs_order)
 
         self.current_contact = np.array([1, 1, 1, 1])
         self.previous_contact = np.array([1, 1, 1, 1])
@@ -208,9 +214,10 @@ class WBInterface:
             state_current |= {"joint_vel_" + leg: np.array(joints_vel[leg]) for leg in legs_order}
 
         # Modulate the desired velocity if the robot is in strange positions
-        ref_base_lin_vel, ref_base_ang_vel = self.rm.modulate_velocities(
-            ref_base_lin_vel, ref_base_ang_vel, feet_pos, hip_pos, base_ori_euler_xyz[2], terrain_pitch
-        )
+        if self.use_velocity_modulator:
+            ref_base_lin_vel, ref_base_ang_vel = self.rm.modulate_velocities(
+                ref_base_lin_vel, ref_base_ang_vel, feet_pos, hip_pos, base_ori_euler_xyz[2], terrain_pitch
+            )
 
         # Update the desired contact sequence ---------------------------
         if self.pgg.start_and_stop_activated:
@@ -506,6 +513,30 @@ class WBInterface:
                 des_foot_vel[leg_name] = np.zeros(3)
 
 
+        # Keep in place the feet that should be in stance but are still in the air
+        if self.use_late_touchdown:
+            late_legs = self.ltc.compute_control(
+                dt=simulation_dt,
+                current_contact=self.current_contact,
+                base_pos=qpos[0:3],
+                base_lin_vel=qvel[0:3],
+                feet_pos=feet_pos,
+                feet_vel=feet_vel,
+                joints_vel=LegsAttr(**{leg: qvel[legs_qvel_idx[leg]] for leg in self.legs_order}),
+                joint_jacobians=joint_jacobians,
+                joint_jacobians_dot=LegsAttr(**{
+                    leg: feet_jac_dot[leg][:, legs_qvel_idx[leg]] for leg in self.legs_order
+                }),
+                legs_mass_matrix=legs_mass_matrix,
+                legs_qfrc_bias=legs_qfrc_bias,
+                nmpc_GRFs=nmpc_GRFs,
+                tau=tau,
+                des_foot_pos=des_foot_pos,
+                des_foot_vel=des_foot_vel,
+            )
+        else: 
+            late_legs = np.zeros(4, dtype=bool)
+
         self.last_des_foot_pos = des_foot_pos
 
         # Compensate for friction -------------------------------------------------------------
@@ -552,7 +583,7 @@ class WBInterface:
             # TODO This should be done over the desired joint positions jacobian
             des_joints_vel = LegsAttr(FL=None, FR=None, RL=None, RR=None)
             for leg_id, leg in enumerate(self.legs_order):
-                if self.current_contact[leg_id] == 0:
+                if self.current_contact[leg_id] == 0 or late_legs[leg_id]:
                     des_joints_vel[leg] = np.linalg.pinv(joint_jacobians[leg]) @ des_foot_vel[leg]
                 else:
                     # A stance foot has zero desired velocity, including at singular poses.
@@ -601,6 +632,7 @@ class WBInterface:
         # self.terrain_computation.reset()
         self.frg.lift_off_positions = initial_feet_pos
         self.rm.reset()
+        self.ltc.reset()
         if cfg.locomotion_params['visual_foothold_adaptation'] != 'blind':
             self.vfa.reset()
             self.vsa.reset()

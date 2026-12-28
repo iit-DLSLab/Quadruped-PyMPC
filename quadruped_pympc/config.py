@@ -298,6 +298,10 @@ locomotion_params = {
     'reflex_max_step_height':    0.5 * hip_height,  # this is the maximum step height that the robot can do if reflexes are enabled
     'reflex_next_steps_height_enhancement': False,
 
+    # If a foot does not find the ground at the planned touchdown (terrain lower than expected), keep it over
+    # the touchdown point while the vertical GRF of the mpc pushes it down. It does not need contact measurements
+    'use_late_touchdown':        False,
+
     # Reference modulator, it modifies the reference given to the mpc (for all the mpc types)
     # The velocity modulator sets the reference velocities to zero if a foot is too far from its nominal position
     'use_velocity_modulator':      True,

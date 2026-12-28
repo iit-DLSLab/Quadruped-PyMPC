@@ -15,7 +15,6 @@ class ReferenceModulator:
 
     def __init__(self):
 
-        self.use_velocity_modulator = cfg.locomotion_params['use_velocity_modulator']
         self.hip_offset_x = cfg.hip_offset_x
         self.hip_offset_y = cfg.hip_offset_y
 
@@ -46,9 +45,6 @@ class ReferenceModulator:
 
         Velocities, feet and hips are in world coordinates; offsets and slope use the horizontal heading frame.
         """
-        if not self.use_velocity_modulator:
-            return ref_base_lin_vel, ref_base_ang_vel
-
         c, s = np.cos(base_yaw), np.sin(base_yaw)
         R_W2H = np.array([[c, s], [-s, c]])
         distances = []
