@@ -209,7 +209,7 @@ class WBInterface:
 
         # Modulate the desired velocity if the robot is in strange positions
         ref_base_lin_vel, ref_base_ang_vel = self.rm.modulate_velocities(
-            ref_base_lin_vel, ref_base_ang_vel, feet_pos, hip_pos, base_ori_euler_xyz[2]
+            ref_base_lin_vel, ref_base_ang_vel, feet_pos, hip_pos, base_ori_euler_xyz[2], terrain_pitch
         )
 
         # Update the desired contact sequence ---------------------------
@@ -314,9 +314,6 @@ class WBInterface:
         R_H2W = R.from_euler("z", base_ori_euler_xyz[2]).as_matrix()
         ref_base_lin_vel = R_H2W.T @ ref_base_lin_vel
         ref_base_lin_vel = R.from_euler("xyz", [terrain_roll, terrain_pitch, 0]).as_matrix() @ ref_base_lin_vel
-        if(np.abs(terrain_pitch) > 0.2):
-            ref_base_lin_vel[0] = ref_base_lin_vel[0]/2.
-            ref_base_lin_vel[2] = ref_base_lin_vel[2]*2
         ref_base_lin_vel = R_H2W @ ref_base_lin_vel
 
         

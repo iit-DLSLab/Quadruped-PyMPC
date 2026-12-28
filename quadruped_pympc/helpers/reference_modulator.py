@@ -6,7 +6,8 @@ from quadruped_pympc import config as cfg
 class ReferenceModulator:
     """Modify the references given to the MPC.
 
-    - Velocity modulator: the reference velocities are set to zero if a foot is too far from its nominal stance.
+    - Velocity modulator: the reference velocities are set to zero if a foot is too far from its nominal stance, and
+      the forward one is reduced on steep terrain.
     - Integrators: integral action on com height, linear velocities, roll, pitch and yaw rate, to compensate for
       model mismatch.
       The integral of the tracking error is subtracted from the reference, so the MPC is asked for more where it lags.
@@ -25,6 +26,10 @@ class ReferenceModulator:
         else:
             self.max_distance = 0.2
 
+        # The forward velocity is scaled from 1 to slope_min_scale between these two terrain pitches [rad]
+        self.slope_range = (0.15, 0.25)
+        self.slope_min_scale = 0.5
+
         self.use_integrators = cfg.locomotion_params['use_integrators']
         self.integrator_gain = cfg.locomotion_params['integrator_gain']
         self.integrator_cap = np.array(cfg.locomotion_params['integrator_cap'], dtype=float)
@@ -36,10 +41,10 @@ class ReferenceModulator:
         self.ref_height_offset = 0.0
         self.ref_pitch_offset = 0.0
 
-    def modulate_velocities(self, ref_base_lin_vel, ref_base_ang_vel, feet_pos, hip_pos, base_yaw):
-        """Limit velocities using displacement from the nominal offset stance.
+    def modulate_velocities(self, ref_base_lin_vel, ref_base_ang_vel, feet_pos, hip_pos, base_yaw, terrain_pitch=0.0):
+        """Limit velocities using displacement from the nominal offset stance, and the slope of the terrain.
 
-        Feet and hips are in world coordinates; offsets use the horizontal heading frame.
+        Velocities, feet and hips are in world coordinates; offsets and slope use the horizontal heading frame.
         """
         if not self.use_velocity_modulator:
             return ref_base_lin_vel, ref_base_ang_vel
@@ -52,13 +57,20 @@ class ReferenceModulator:
             offset = np.array([sign_x * self.hip_offset_x, sign_y * self.hip_offset_y])
             distances.append(np.linalg.norm(foot_to_hip - offset))
 
-        if(ref_base_lin_vel[0] < 0.01 and ref_base_lin_vel[1] < 0.01):
+        if np.linalg.norm(ref_base_lin_vel[:2]) < 0.01:
             # If the robot is not moving, we don't need to modulate the velocities
             return ref_base_lin_vel, ref_base_ang_vel
 
         if any(distance > self.max_distance for distance in distances):
             ref_base_lin_vel = ref_base_lin_vel * 0.0
             ref_base_ang_vel = ref_base_ang_vel * 0.0
+
+        # Slow down on steep terrain, only along the forward direction. The transition is gradual, otherwise the
+        # reference would jump when the estimated slope oscillates around a threshold
+        scale = np.interp(np.abs(terrain_pitch), self.slope_range, (1.0, self.slope_min_scale))
+        ref_base_lin_vel_H = R_W2H @ ref_base_lin_vel[:2]
+        ref_base_lin_vel_H[0] *= scale
+        ref_base_lin_vel = np.array([*(R_W2H.T @ ref_base_lin_vel_H), ref_base_lin_vel[2]])
 
         return ref_base_lin_vel, ref_base_ang_vel
 
