@@ -39,45 +39,21 @@ class TerrainEstimator:
         # Rotation matrix R_yaw
         R_W2H = np.array([[np.cos(yaw), np.sin(yaw), 0], [-np.sin(yaw), np.cos(yaw), 0], [0, 0, 1]])
 
-        # Extracting 3-element segments from liftoff_position_z_ and x_op_
-        seg0 = feet_pos["FL"]
-        seg3 = feet_pos["FR"]
-        seg6 = feet_pos["RL"]
-        seg9 = feet_pos["RR"]
+        # Fit the plane z = a*x + b*y + c to the feet, in the heading frame. With the feet of a diagonal higher than
+        # the others the slopes of the two sides cancel out, as they should
+        feet = np.array([R_W2H @ (feet_pos[leg] - base_position) for leg in ("FL", "FR", "RL", "RR")])
+        a, b, _ = np.linalg.lstsq(np.column_stack((feet[:, 0:2], np.ones(4))), feet[:, 2], rcond=None)[0]
+        pitch = -np.arctan(a)
+        roll = np.arctan(b)
 
-        # Calculating differences
-        # TODO: Feet position in base frame?
-        front_difference = R_W2H @ (seg0 - base_position) - R_W2H @ (seg3 - base_position)
-        back_difference = R_W2H @ (seg6 - base_position) - R_W2H @ (seg9 - base_position)
-        left_difference = R_W2H @ (seg0 - base_position) - R_W2H @ (seg6 - base_position)
-        right_difference = R_W2H @ (seg3 - base_position) - R_W2H @ (seg9 - base_position)
-
-        # Calculating pitch and roll
-        # TODO: Docstring
-        pitch = (
-            np.arctan(np.abs(left_difference[2]) / np.abs(left_difference[0] + 0.001))
-            + np.arctan(np.abs(right_difference[2]) / np.abs(right_difference[0] + 0.001))
-        ) * 0.5
-
-        roll = (
-            np.arctan(np.abs(front_difference[2]) / np.abs(front_difference[1] + 0.001))
-            + np.arctan(np.abs(back_difference[2]) / np.abs(back_difference[1] + 0.001))
-        ) * 0.5
-
-        # Adjusting signs of pitch and roll TODO: Adjusting what and for what?
-        if (front_difference[2] * 0.5 + back_difference[2] * 0.5) < 0:
-            roll = -roll
-        if (left_difference[2] * 0.5 + right_difference[2] * 0.5) > 0:
-            pitch = -pitch
-
-
+        # Low-pass filter, applied once per call: at 500 Hz the time constant is 0.4 s
         if self.roll_activated:
-            self.terrain_roll = self.terrain_roll * 0.99 + roll * 0.01
+            self.terrain_roll = self.terrain_roll * 0.995 + roll * 0.005
         else:
             self.terrain_roll = 0.0
         
         if self.pitch_activated:
-            self.terrain_pitch = self.terrain_pitch * 0.99 + pitch * 0.01
+            self.terrain_pitch = self.terrain_pitch * 0.995 + pitch * 0.005
         else:
             self.terrain_pitch = 0.0
 
@@ -122,7 +98,7 @@ if __name__ == "__main__":
     rng = np.random.default_rng(7)
 
     # Time is illustrative: the estimator filters once per call, without a dt.
-    # At 100 Hz, the angle filter (0.99 old + 0.01 new) takes about 1 s to respond.
+    # At 100 Hz, the angle filter (0.995 old + 0.005 new) has a time constant of 2 s.
     time = np.arange(1600) * 0.01
     phase = np.where(time < 2.0, 0, np.where(time < 9.0, 1, 2))
     true_roll = np.deg2rad(np.array([0.0, 8.0, -5.0])[phase])
