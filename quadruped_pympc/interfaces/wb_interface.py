@@ -83,8 +83,6 @@ class WBInterface:
             position_gain_fb=position_gain_fb,
             velocity_gain_fb=velocity_gain_fb,
             generator=swing_generator,
-            joint_position_gain_fb=cfg.locomotion_params['swing_joint_position_gain_fb'],
-            joint_velocity_gain_fb=cfg.locomotion_params['swing_joint_velocity_gain_fb'],
         )
         self.last_des_foot_pos = LegsAttr(*[np.zeros((3,)) for _ in range(4)])
         
@@ -151,7 +149,6 @@ class WBInterface:
         ref_base_lin_vel: np.ndarray,
         ref_base_ang_vel: np.ndarray,
         mujoco_contact: np.ndarray = None,
-        joints_vel: LegsAttr = None,
         swing_heightmap=None,
     ) -> [dict, dict, list, LegsAttr, list, list, float, bool]:
         """Update the state and reference for the whole body controller, including the contact sequence, footholds, and terrain estimation.
@@ -170,7 +167,6 @@ class WBInterface:
             simulation_dt (float): simulation time step
             ref_base_lin_vel (np.ndarray): reference base linear velocity in world frame
             ref_base_ang_vel (np.ndarray): reference base angular velocity in world frame
-            joints_vel (LegsAttr): joint velocities, used only by the 'kinodynamic' mpc with the full centroidal model
             swing_heightmap: elongated heightmap used to sample the terrain under the swings, only if not blind.
                 If None, the swings do not consider the terrain
 
@@ -210,8 +206,6 @@ class WBInterface:
             joint_RL=joints_pos.RL,
             joint_RR=joints_pos.RR,
         )
-        if joints_vel is not None:
-            state_current |= {"joint_vel_" + leg: np.array(joints_vel[leg]) for leg in legs_order}
 
         # Modulate the desired velocity if the robot is in strange positions
         if self.use_velocity_modulator:
@@ -304,11 +298,6 @@ class WBInterface:
                     base_ori_euler_xyz[2],
                     footholds_adapted=self.vfa.initialized,
                 )
-                if cfg.mpc_params['type'] == 'kinodynamic':
-                    # It follows the swing by itself, so the generator is needed before the mpc
-                    self.stc.vision_swing_generators = self.vsa.update_swing_generators(
-                        self.current_contact, self.stc.swing_time, self.stc.swing_generator, ref_feet_pos
-                    )
         else:
             ref_feet_constraints = LegsAttr(FL=None, FR=None, RL=None, RR=None)
 
@@ -354,23 +343,6 @@ class WBInterface:
             ref_position=ref_pos,
         )
 
-        if cfg.mpc_params['type'] == 'kinodynamic':
-            # The kinodynamic mpc computes by itself the trajectory of the feet along the horizon,
-            # it needs only the status of the swing
-            ref_state["swing_status"] = dict(
-                swing_time=list(self.stc.swing_time),
-                lift_off=[np.array(self.frg.lift_off_positions[leg], dtype=float) for leg in legs_order],
-                hitmoments=[self.esd.hitmoments[leg] for leg in legs_order],
-                hitpoints=[self.esd.hitpoints[leg] for leg in legs_order],
-                next_steps_height_enhancement=getattr(
-                    self.stc.swing_generator, "reflex_next_steps_height_enhancement", False
-                ),
-                vision_swing_generators=list(self.stc.vision_swing_generators),
-                phase_signal=self.pgg.phase_signal,
-                step_freq=self.pgg.step_freq,
-                duty_factor=self.pgg.duty_factor,
-            )
-
         # -------------------------------------------------------------------------------------------------
 
         if cfg.mpc_params['optimize_step_freq']:
@@ -401,9 +373,6 @@ class WBInterface:
         tau: LegsAttr,
         optimize_swing: int,
         best_sample_freq: float,
-        nmpc_joints_pos,
-        nmpc_joints_vel,
-        nmpc_joints_acc,
         nmpc_predicted_state,
         mujoco_contact: np.ndarray = None,
     ) -> LegsAttr:
@@ -460,35 +429,14 @@ class WBInterface:
         des_foot_pos = LegsAttr(FL=None, FR=None, RL=None, RR=None)
         des_foot_vel = LegsAttr(FL=None, FR=None, RL=None, RR=None)
 
-        if cfg.locomotion_params['visual_foothold_adaptation'] != 'blind' and cfg.mpc_params['type'] != 'kinodynamic':
+        if cfg.locomotion_params['visual_foothold_adaptation'] != 'blind':
             self.stc.vision_swing_generators = self.vsa.update_swing_generators(
                 self.current_contact, self.stc.swing_time, self.stc.swing_generator, nmpc_footholds
             )
 
-        # The swing controller is in the end-effector space, except for the kinodynamic mpc that gives directly
-        # the references of the joints
+        # The swing controller is in the end-effector space
         for leg_id, leg_name in enumerate(self.legs_order):
-            if self.current_contact[leg_id] == 0 and cfg.mpc_params['type'] == 'kinodynamic':
-                tau[leg_name] = self.stc.compute_swing_control_joint_space(
-                    nmpc_joints_pos[leg_name],
-                    nmpc_joints_vel[leg_name],
-                    nmpc_joints_acc[leg_name],
-                    qpos[legs_qpos_idx[leg_name]],
-                    qvel[legs_qvel_idx[leg_name]],
-                    legs_mass_matrix[leg_name],
-                    legs_qfrc_bias[leg_name],
-                )
-                # The mpc replans from the measured joints, so the early stance detector has to compare the foot
-                # with the swing trajectory
-                des_foot_pos[leg_name], _, _ = self.stc.compute_swing_references(
-                    leg_id,
-                    self.stc.swing_time[leg_id],
-                    self.frg.lift_off_positions[leg_name],
-                    nmpc_footholds[leg_name],
-                    self.esd.hitmoments[leg_name],
-                    self.esd.hitpoints[leg_name],
-                )
-            elif (
+            if (
                 self.current_contact[leg_id] == 0
             ):  # If in swing phase, compute the swing trajectory tracking control.
                 tau[leg_name], des_foot_pos[leg_name], des_foot_vel[leg_name] = (
@@ -549,12 +497,9 @@ class WBInterface:
                 if self.current_contact[leg_id] == 1:
                     continue
 
-                if cfg.mpc_params['type'] == 'kinodynamic':
-                    ref_leg_qvel = nmpc_joints_vel[leg_name]
-                else:
-                    # The swing reference is in world frame, so remove the foot velocity due to the base motion
-                    base_foot_vel = feet_jac[leg_name][:, 0:6] @ qvel[0:6]
-                    ref_leg_qvel = np.linalg.pinv(joint_jacobians[leg_name]) @ (des_foot_vel[leg_name] - base_foot_vel)
+                # The swing reference is in world frame, so remove the foot velocity due to the base motion
+                base_foot_vel = feet_jac[leg_name][:, 0:6] @ qvel[0:6]
+                ref_leg_qvel = np.linalg.pinv(joint_jacobians[leg_name]) @ (des_foot_vel[leg_name] - base_foot_vel)
                 # pinv blows up near singular poses (knee stretched), the saturation bounds the viscous term
                 ref_leg_qvel = np.clip(ref_leg_qvel, -self.friction_compensation_max_vel, self.friction_compensation_max_vel)
 
@@ -565,35 +510,28 @@ class WBInterface:
 
 
         # Compute PD targets for the joints ----------------------------------------------------------------
-        if cfg.mpc_params['type'] != 'kinodynamic':
-            qpos_predicted = copy.deepcopy(qpos)
-            # TODO use predicted rotation too
-            # qpos_predicted[0:3] = nmpc_predicted_state[0:3]
-            temp = self.ik.compute_solution(
-                qpos_predicted, des_foot_pos.FL, des_foot_pos.FR, des_foot_pos.RL, des_foot_pos.RR
-            )
+        qpos_predicted = copy.deepcopy(qpos)
+        # TODO use predicted rotation too
+        # qpos_predicted[0:3] = nmpc_predicted_state[0:3]
+        temp = self.ik.compute_solution(
+            qpos_predicted, des_foot_pos.FL, des_foot_pos.FR, des_foot_pos.RL, des_foot_pos.RR
+        )
 
-            des_joints_pos = LegsAttr(
-                FL=np.array(temp[0:3]).reshape((3,)),
-                FR=np.array(temp[3:6]).reshape((3,)),
-                RL=np.array(temp[6:9]).reshape((3,)),
-                RR=np.array(temp[9:12]).reshape((3,)),
-            )
+        des_joints_pos = LegsAttr(
+            FL=np.array(temp[0:3]).reshape((3,)),
+            FR=np.array(temp[3:6]).reshape((3,)),
+            RL=np.array(temp[6:9]).reshape((3,)),
+            RR=np.array(temp[9:12]).reshape((3,)),
+        )
 
-            # TODO This should be done over the desired joint positions jacobian
-            des_joints_vel = LegsAttr(FL=None, FR=None, RL=None, RR=None)
-            for leg_id, leg in enumerate(self.legs_order):
-                if self.current_contact[leg_id] == 0 or late_legs[leg_id]:
-                    des_joints_vel[leg] = np.linalg.pinv(joint_jacobians[leg]) @ des_foot_vel[leg]
-                else:
-                    # A stance foot has zero desired velocity, including at singular poses.
-                    des_joints_vel[leg] = np.zeros(3)
-
-        else:
-            # In the case of the kinodynamic model, we just use the NMPC predicted joints
-            # (copied, since they are saturated below)
-            des_joints_pos = copy.deepcopy(nmpc_joints_pos)
-            des_joints_vel = copy.deepcopy(nmpc_joints_vel)
+        # TODO This should be done over the desired joint positions jacobian
+        des_joints_vel = LegsAttr(FL=None, FR=None, RL=None, RR=None)
+        for leg_id, leg in enumerate(self.legs_order):
+            if self.current_contact[leg_id] == 0 or late_legs[leg_id]:
+                des_joints_vel[leg] = np.linalg.pinv(joint_jacobians[leg]) @ des_foot_vel[leg]
+            else:
+                # A stance foot has zero desired velocity, including at singular poses.
+                des_joints_vel[leg] = np.zeros(3)
 
         # Saturate of desired joint positions and velocities
         max_joints_pos_difference = 3.0

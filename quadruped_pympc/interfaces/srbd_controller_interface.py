@@ -28,7 +28,6 @@ class SRBDControllerInterface:
         # 'sampling' is a gpu-based mpc that samples the GRF
         # 'collaborative' optimized directly the GRF and has a passive arm model inside
         # 'lyapunov' optimized directly the GRF and has a Lyapunov-based stability constraint
-        # 'kinodynamic' sbrd with joints - experimental
         if self.type == "nominal":
             from quadruped_pympc.controllers.gradient.nominal.centroidal_nmpc_nominal import Acados_NMPC_Nominal
 
@@ -67,18 +66,6 @@ class SRBDControllerInterface:
 
                 self.batched_controller = Acados_NMPC_GaitAdaptive()
 
-        elif cfg.mpc_params['type'] == 'kinodynamic':
-            from quadruped_pympc.controllers.gradient.kinodynamic.kinodynamic_nmpc import Acados_NMPC_KinoDynamic
-
-            self.controller = Acados_NMPC_KinoDynamic()
-
-            if self.optimize_step_freq:
-                from quadruped_pympc.controllers.gradient.nominal.centroidal_nmpc_gait_adaptive import (
-                    Acados_NMPC_GaitAdaptive,
-                )
-
-                self.batched_controller = Acados_NMPC_GaitAdaptive()
-
         elif self.type == "sampling":
             if self.optimize_step_freq:
                 from quadruped_pympc.controllers.sampling.centroidal_nmpc_jax_gait_adaptive import Sampling_MPC
@@ -98,7 +85,7 @@ class SRBDControllerInterface:
         optimize_swing: int,
         external_wrenches: np.ndarray = np.zeros((6,)),
         time_since_last_solve: float = None,
-    ) -> [LegsAttr, LegsAttr, LegsAttr, LegsAttr, LegsAttr, float]:
+    ) -> [LegsAttr, LegsAttr, float, np.ndarray]:
         """Compute the control using the SRBD method
 
         Args:
@@ -225,45 +212,11 @@ class SRBDControllerInterface:
                 RR=state_current["foot_RR"] if current_contact[3] else ref_state["ref_foot_RR"][0],
             )
 
-            nmpc_joints_pos = None
-            nmpc_joints_vel = None
-            nmpc_joints_acc = None
-
         # If we use Gradient-Based MPC
         else:
-            if self.type == 'kinodynamic':
-                (
-                    nmpc_GRFs,
-                    nmpc_footholds,
-                    nmpc_joints_pos,
-                    nmpc_joints_vel,
-                    nmpc_joints_acc,
-                    nmpc_predicted_state,
-                    status,
-                ) = self.controller.compute_control(
-                    state_current, ref_state, contact_sequence, inertia=inertia, external_wrenches=external_wrenches
-                )
-
-                nmpc_joints_pos = LegsAttr(
-                    FL=nmpc_joints_pos[0:3], FR=nmpc_joints_pos[3:6], RL=nmpc_joints_pos[6:9], RR=nmpc_joints_pos[9:12]
-                )
-
-                nmpc_joints_vel = LegsAttr(
-                    FL=nmpc_joints_vel[0:3], FR=nmpc_joints_vel[3:6], RL=nmpc_joints_vel[6:9], RR=nmpc_joints_vel[9:12]
-                )
-
-                nmpc_joints_acc = LegsAttr(
-                    FL=nmpc_joints_acc[0:3], FR=nmpc_joints_acc[3:6], RL=nmpc_joints_acc[6:9], RR=nmpc_joints_acc[9:12]
-                )
-
-            else:
-                nmpc_GRFs, nmpc_footholds, nmpc_predicted_state, _ = self.controller.compute_control(
-                    state_current, ref_state, contact_sequence, inertia=inertia, external_wrenches=external_wrenches
-                )
-
-                nmpc_joints_pos = None
-                nmpc_joints_vel = None
-                nmpc_joints_acc = None
+            nmpc_GRFs, nmpc_footholds, nmpc_predicted_state, _ = self.controller.compute_control(
+                state_current, ref_state, contact_sequence, inertia=inertia, external_wrenches=external_wrenches
+            )
 
             nmpc_footholds = LegsAttr(
                 FL=nmpc_footholds[0], FR=nmpc_footholds[1], RL=nmpc_footholds[2], RR=nmpc_footholds[3]
@@ -282,9 +235,6 @@ class SRBDControllerInterface:
         return (
             nmpc_GRFs,
             nmpc_footholds,
-            nmpc_joints_pos,
-            nmpc_joints_vel,
-            nmpc_joints_acc,
             best_sample_freq,
             nmpc_predicted_state,
         )

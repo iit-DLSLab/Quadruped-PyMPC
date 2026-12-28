@@ -108,7 +108,6 @@ mpc_params = {
     # 'sampling' is a gpu-based mpc that samples the GRF
     # 'collaborative' optimized directly the GRF and has a passive arm model inside
     # 'lyapunov' optimized directly the GRF and has a Lyapunov-based stability constraint
-    # 'kinodynamic' sbrd with joints - experimental
     'type':                                    'nominal',
 
     # print the mpc info
@@ -262,10 +261,6 @@ locomotion_params = {
     'swing_generator':             'hermite',  # 'scipy', 'hermite', 'bezier'
     'swing_position_gain_fb':      500,
     'swing_velocity_gain_fb':      10,
-    # Swing PD in joint space, used only by the 'kinodynamic' mpc that provides the references of the joints
-    # Scaled with mass and size of the robot (on go2 they are ~40 and ~2)
-    'swing_joint_position_gain_fb':  9.0 * mass * hip_height,  # [Nm/rad]
-    'swing_joint_velocity_gain_fb':  0.45 * mass * hip_height,  # [Nms/rad]
     'impedence_joint_position_gain':  10.0,
     'impedence_joint_velocity_gain':  2.0,
 

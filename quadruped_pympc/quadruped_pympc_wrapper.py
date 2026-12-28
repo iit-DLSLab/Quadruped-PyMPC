@@ -41,9 +41,6 @@ class QuadrupedPyMPC_Wrapper:
 
         self.nmpc_GRFs = LegsAttr(FL=np.zeros(3), FR=np.zeros(3), RL=np.zeros(3), RR=np.zeros(3))
         self.nmpc_footholds = LegsAttr(FL=np.zeros(3), FR=np.zeros(3), RL=np.zeros(3), RR=np.zeros(3))
-        self.nmpc_joints_pos = LegsAttr(FL=np.zeros(3), FR=np.zeros(3), RL=np.zeros(3), RR=np.zeros(3))
-        self.nmpc_joints_vel = LegsAttr(FL=np.zeros(3), FR=np.zeros(3), RL=np.zeros(3), RR=np.zeros(3))
-        self.nmpc_joints_acc = LegsAttr(FL=np.zeros(3), FR=np.zeros(3), RL=np.zeros(3), RR=np.zeros(3))
         self.nmpc_predicted_state = np.zeros(12)
         self.best_sample_freq = self.wb_interface.pgg.step_freq
 
@@ -132,7 +129,6 @@ class QuadrupedPyMPC_Wrapper:
                 ref_base_lin_vel,
                 ref_base_ang_vel,
                 mujoco_contact,
-                joints_vel=LegsAttr(**{leg: qvel[legs_qvel_idx[leg]] for leg in legs_order}),
                 swing_heightmap=swing_heightmap,
             )
         )
@@ -147,9 +143,6 @@ class QuadrupedPyMPC_Wrapper:
             (
                 self.nmpc_GRFs,
                 self.nmpc_footholds,
-                self.nmpc_joints_pos,
-                self.nmpc_joints_vel,
-                self.nmpc_joints_acc,
                 self.best_sample_freq,
                 self.nmpc_predicted_state,
             ) = self.srbd_controller_interface.compute_control(
@@ -216,9 +209,6 @@ class QuadrupedPyMPC_Wrapper:
             tau,
             optimize_swing,
             self.best_sample_freq,
-            self.nmpc_joints_pos,
-            self.nmpc_joints_vel,
-            self.nmpc_joints_acc,
             self.nmpc_predicted_state,
             mujoco_contact,
         )

@@ -84,29 +84,23 @@ if(USE_PROCESS_SHARED_MEMORY_MPC):
     # Payload layout (float64):
     # 0..11   : GRF   (4 legs × 3)
     # 12..23  : Footholds (4×3)
-    # 24..35  : Joints pos (4×3)
-    # 36..47  : Joints vel (4×3)
-    # 48..59  : Joints acc (4×3)
-    # 60..71  : Predicted state (12)
-    # 72      : best_sample_freq (1)
-    # 73      : last_mpc_loop_time (1)
-    # 74      : stamp_mono (1)
-    # 75      : riccati feedback valid (1)
-    # 76..99  : riccati x_mpc (24)
-    # 100..387: riccati K (12x24)
-    N_DBL = 388
+    # 24..35  : Predicted state (12)
+    # 36      : best_sample_freq (1)
+    # 37      : last_mpc_loop_time (1)
+    # 38      : stamp_mono (1)
+    # 39      : riccati feedback valid (1)
+    # 40..63  : riccati x_mpc (24)
+    # 64..351 : riccati K (12x24)
+    N_DBL = 352
     IDX_GRF   = slice(0, 12)
     IDX_FH    = slice(12, 24)
-    IDX_JP    = slice(24, 36)
-    IDX_JV    = slice(36, 48)
-    IDX_JA    = slice(48, 60)
-    IDX_PRED  = slice(60, 72)
-    IDX_BSF   = 72
-    IDX_LAST  = 73
-    IDX_STAMP = 74
-    IDX_RIC_VALID = 75
-    IDX_RIC_X = slice(76, 100)
-    IDX_RIC_K = slice(100, 388)
+    IDX_PRED  = slice(24, 36)
+    IDX_BSF   = 36
+    IDX_LAST  = 37
+    IDX_STAMP = 38
+    IDX_RIC_VALID = 39
+    IDX_RIC_X = slice(40, 64)
+    IDX_RIC_K = slice(64, 352)
 
     def legsattr_to12(legs: LegsAttr) -> np.ndarray:
         return np.concatenate([np.asarray(legs.FL).reshape(-1),
@@ -218,9 +212,6 @@ class Quadruped_PyMPC_Node(Node):
         # in the case of the use of thread. In any case, i initialize them here
         self.nmpc_GRFs = LegsAttr(FL=np.zeros(3), FR=np.zeros(3), RL=np.zeros(3), RR=np.zeros(3))
         self.nmpc_footholds = LegsAttr(FL=np.zeros(3), FR=np.zeros(3), RL=np.zeros(3), RR=np.zeros(3))
-        self.nmpc_joints_pos = LegsAttr(FL=np.zeros(3), FR=np.zeros(3), RL=np.zeros(3), RR=np.zeros(3))
-        self.nmpc_joints_vel = LegsAttr(FL=np.zeros(3), FR=np.zeros(3), RL=np.zeros(3), RR=np.zeros(3))
-        self.nmpc_joints_acc = LegsAttr(FL=np.zeros(3), FR=np.zeros(3), RL=np.zeros(3), RR=np.zeros(3))
         self.nmpc_predicted_state = np.zeros(12)
         # (K, x_mpc) of the last MPC solution, see 'use_riccati_feedback' in the config
         self.riccati_feedback = (None, None)
@@ -311,9 +302,6 @@ class Quadruped_PyMPC_Node(Node):
                     last_mpc_solve_time = mpc_solve_time
                     self.nmpc_GRFs,  \
                     self.nmpc_footholds, \
-                    self.nmpc_joints_pos, \
-                    self.nmpc_joints_vel, \
-                    self.nmpc_joints_acc, \
                     self.best_sample_freq,\
                     self.nmpc_predicted_state = self.srbd_controller_interface.compute_control(self.state_current,
                                                                             self.ref_state,
@@ -371,9 +359,6 @@ class Quadruped_PyMPC_Node(Node):
             last_mpc_solve_time = mpc_solve_time
             nmpc_GRFs,  \
             nmpc_footholds, \
-            nmpc_joints_pos, \
-            nmpc_joints_vel, \
-            nmpc_joints_acc, \
             best_sample_freq,\
             nmpc_predicted_state = self.srbd_controller_interface.compute_control(state_current,
                                                                     ref_state,
@@ -386,7 +371,7 @@ class Quadruped_PyMPC_Node(Node):
                 
                 
             last_mpc_loop_time = time.time() - last_mpc_process_time
-            output_data_process.put([nmpc_GRFs, nmpc_footholds, nmpc_joints_pos, nmpc_joints_vel, nmpc_joints_acc, best_sample_freq, nmpc_predicted_state, last_mpc_loop_time,
+            output_data_process.put([nmpc_GRFs, nmpc_footholds, best_sample_freq, nmpc_predicted_state, last_mpc_loop_time,
                                      self.srbd_controller_interface.get_riccati_feedback()])
                 
                 
@@ -438,9 +423,6 @@ class Quadruped_PyMPC_Node(Node):
             last_mpc_solve_time = mpc_solve_time
             nmpc_GRFs,  \
             nmpc_footholds, \
-            nmpc_joints_pos, \
-            nmpc_joints_vel, \
-            nmpc_joints_acc, \
             best_sample_freq,\
             nmpc_predicted_state = self.srbd_controller_interface.compute_control(state_current,
                                                                     ref_state,
@@ -459,10 +441,6 @@ class Quadruped_PyMPC_Node(Node):
             # pack payload
             arr[IDX_GRF]  = legsattr_to12(nmpc_GRFs)
             arr[IDX_FH]   = legsattr_to12(nmpc_footholds)
-            # The joints are available only with the 'kinodynamic' mpc
-            arr[IDX_JP]   = legsattr_to12(nmpc_joints_pos) if nmpc_joints_pos is not None else 0.0
-            arr[IDX_JV]   = legsattr_to12(nmpc_joints_vel) if nmpc_joints_vel is not None else 0.0
-            arr[IDX_JA]   = legsattr_to12(nmpc_joints_acc) if nmpc_joints_acc is not None else 0.0
             arr[IDX_PRED] = np.asarray(nmpc_predicted_state).reshape(-1)[:12]
             arr[IDX_BSF]  = float(best_sample_freq)
             arr[IDX_LAST] = float(last_mpc_loop_time)
@@ -646,8 +624,7 @@ class Quadruped_PyMPC_Node(Node):
                                                 legs_order,
                                                 simulation_dt,
                                                 ref_base_lin_vel,
-                                                ref_base_ang_vel,
-                                                joints_vel=LegsAttr(**{leg: qvel[legs_qvel_idx[leg]] for leg in legs_order}))
+                                                ref_base_ang_vel)
 
 
         
@@ -673,13 +650,10 @@ class Quadruped_PyMPC_Node(Node):
                 data = self.output_data_process.get_nowait()
                 self.nmpc_GRFs = data[0]
                 self.nmpc_footholds = data[1]
-                self.nmpc_joints_pos = data[2]
-                self.nmpc_joints_vel = data[3]
-                self.nmpc_joints_acc = data[4]
-                self.best_sample_freq = data[5]
-                self.nmpc_predicted_state = data[6]
-                self.last_mpc_loop_time = data[7]
-                self.riccati_feedback = data[8]
+                self.best_sample_freq = data[2]
+                self.nmpc_predicted_state = data[3]
+                self.last_mpc_loop_time = data[4]
+                self.riccati_feedback = data[5]
         
         elif(USE_PROCESS_SHARED_MEMORY_MPC):
             # Send the state to the MPC process at mpc_params['frequency']: it solves as soon as it gets it, so on
@@ -701,9 +675,6 @@ class Quadruped_PyMPC_Node(Node):
                     if s1 == s2 and (s2 % 2 == 0):
                         self.nmpc_GRFs        = vec12_to_legsattr(tmp[IDX_GRF])
                         self.nmpc_footholds   = vec12_to_legsattr(tmp[IDX_FH])
-                        self.nmpc_joints_pos  = vec12_to_legsattr(tmp[IDX_JP])
-                        self.nmpc_joints_vel  = vec12_to_legsattr(tmp[IDX_JV])
-                        self.nmpc_joints_acc  = vec12_to_legsattr(tmp[IDX_JA])
                         self.nmpc_predicted_state = tmp[IDX_PRED].copy()
                         self.best_sample_freq  = float(tmp[IDX_BSF])
                         self.last_mpc_loop_time = float(tmp[IDX_LAST])
@@ -721,9 +692,6 @@ class Quadruped_PyMPC_Node(Node):
                 self.last_mpc_solve_time = mpc_solve_time
                 self.nmpc_GRFs,  \
                 self.nmpc_footholds, \
-                self.nmpc_joints_pos, \
-                self.nmpc_joints_vel, \
-                self.nmpc_joints_acc, \
                 self.best_sample_freq, \
                 self.nmpc_predicted_state = self.srbd_controller_interface.compute_control(state_current,
                                                                         ref_state,
@@ -773,9 +741,6 @@ class Quadruped_PyMPC_Node(Node):
                                                                                 self.tau,
                                                                                 optimize_swing,
                                                                                 self.best_sample_freq,
-                                                                                self.nmpc_joints_pos,
-                                                                                self.nmpc_joints_vel,
-                                                                                self.nmpc_joints_acc, 
                                                                                 self.nmpc_predicted_state)
         
 

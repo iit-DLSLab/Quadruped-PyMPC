@@ -20,8 +20,6 @@ class SwingTrajectoryController:
         position_gain_fb: np.ndarray,
         velocity_gain_fb: np.ndarray,
         generator: str,
-        joint_position_gain_fb: float = 40.0,
-        joint_velocity_gain_fb: float = 2.0,
     ) -> None:
         self.generator = generator
 
@@ -29,9 +27,6 @@ class SwingTrajectoryController:
 
         self.position_gain_fb = position_gain_fb
         self.velocity_gain_fb = velocity_gain_fb
-        # Gains of the swing controller in joint space, [Nm/rad] and [Nms/rad]
-        self.joint_position_gain_fb = joint_position_gain_fb
-        self.joint_velocity_gain_fb = joint_velocity_gain_fb
         self.swing_period = swing_period
         self.swing_time = [0, 0, 0, 0]
         # Generators of each leg that avoid the terrain, None if blind (see VisualSwingAdaptation)
@@ -101,29 +96,6 @@ class SwingTrajectoryController:
     
 
         return tau_swing, des_foot_pos, des_foot_vel
-
-    def compute_swing_control_joint_space(
-        self, nmpc_joints_pos, nmpc_joints_vel, nmpc_joints_acc, qpos, qvel, legs_mass_matrix, legs_qfrc_bias
-    ):
-        """PD on the joints of a swing leg, with the references of the kinodynamic mpc.
-
-        Args:
-            nmpc_joints_pos, nmpc_joints_vel, nmpc_joints_acc: (3,) joints references
-            qpos, qvel: (3,) measured joints positions and velocities
-            legs_mass_matrix: (3, 3) mass matrix of the leg
-            legs_qfrc_bias: (3,) gravity, coriolis and centrifugal torques
-
-        Returns:
-            (3,) joint torques
-        """
-        error_position = (nmpc_joints_pos - qpos).reshape((3,))
-        error_velocity = (nmpc_joints_vel - qvel).reshape((3,))
-
-        tau_swing = self.joint_position_gain_fb * error_position + self.joint_velocity_gain_fb * error_velocity
-        if self.use_feedback_linearization:
-            tau_swing += legs_mass_matrix @ nmpc_joints_acc.reshape((3,)) + legs_qfrc_bias
-
-        return tau_swing
 
     def update_swing_time(self, current_contact, legs_order, dt):
         for leg_id, leg_name in enumerate(legs_order):
