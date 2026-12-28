@@ -309,13 +309,15 @@ class WBInterface:
 
         # Update state reference ------------------------------------------------------------------------
 
-        # Rotate the reference base linear velocity to the terrain frame
+        # Rotate the reference base linear velocity to the terrain frame. The slope is estimated in the heading
+        # frame, so the velocity is brought there and back to the world frame at the end
+        R_H2W = R.from_euler("z", base_ori_euler_xyz[2]).as_matrix()
+        ref_base_lin_vel = R_H2W.T @ ref_base_lin_vel
         ref_base_lin_vel = R.from_euler("xyz", [terrain_roll, terrain_pitch, 0]).as_matrix() @ ref_base_lin_vel
-        if(terrain_pitch > 0.0):
-            ref_base_lin_vel[2] = -ref_base_lin_vel[2]
         if(np.abs(terrain_pitch) > 0.2):
             ref_base_lin_vel[0] = ref_base_lin_vel[0]/2.
             ref_base_lin_vel[2] = ref_base_lin_vel[2]*2
+        ref_base_lin_vel = R_H2W @ ref_base_lin_vel
 
         
         ref_pos = np.array([0, 0, cfg.hip_height])
